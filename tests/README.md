@@ -1,11 +1,14 @@
-# Datum save-format tests
+# Datum tests
 
 These check the one thing in Datum that quietly ruins a job if it breaks: a saved PDF
 has to show its markups in Adobe or Chrome **and** reopen in Datum with every markup
 live, editable, and sitting on a clean background rather than doubled up on top of a
 baked-in copy of itself.
 
-They drive the real `BDM-PDF-Markup-Tool.html` in a real Chromium.
+Since v3.45 there are two more suites: the **measurement and take-off maths** a BOQ
+rests on, and the **agent command API** (`window.datum`) with its guardrails.
+
+They all drive the real `BDM-PDF-Markup-Tool.html` in a real Chromium.
 
 ## Running them
 
@@ -19,6 +22,12 @@ npm test
 
 Takes a few minutes. The last line says whether everything passed.
 
+To run only some suites (`save`, `measure`, `agent`):
+
+```bash
+npm test -- --only measure,agent
+```
+
 To also check that a set bigger than the old ceiling still saves:
 
 ```bash
@@ -28,7 +37,8 @@ npm test -- --large 150
 That builds and saves a 150MB drawing set, so give it longer and a machine with
 a few GB free.
 
-If Chromium is somewhere unusual, point at it:
+On Windows the harness finds Chrome or Edge by itself. If Chromium is somewhere
+unusual, point at it:
 
 ```bash
 CHROMIUM_PATH=/path/to/chrome npm test
@@ -55,6 +65,26 @@ the user goes through.
   double-stacks and nothing grows round over round.
 - Files written by older builds still open: both the compressed and uncompressed
   hex formats, with their clean source intact.
+
+**Measurement and take-off maths** (`measure.test.mjs`): Datum's own geometry,
+calibration and take-off functions, fed shapes whose answers are known by hand.
+
+- Shoelace area on concave shapes; open runs vs closed perimeters.
+- The 1:N formula, `guessScale`, and scale resolution: viewport, then page, then the
+  scale borrowed from another page.
+- Labels never show raw px; title-block scale reading, including a "1:100 @ A1" note
+  on an A3 sheet (that sheet is 1:200).
+- Every take-off type: length with markup, area with a deduction, assemblies,
+  vertical with a per-shape height, volume through a second link, counts with a
+  deduction, manual items, a viewport-scaled shape, an uncalibrated page.
+
+**Agent command API** (`agent-api.test.mjs`): mostly about what the API refuses.
+
+- No quantity on a page with no scale, a borrowed scale, a title-block scale, or an
+  agent-set scale nobody has verified; a failed `scale_verify` withdraws trust.
+- Crossed polygons, off-page points and shapes straddling a viewport edge are refused.
+- A batch is all-or-nothing and one undo step; a failed batch even undoes a scale it set.
+- Agent markups are tagged for review, and only a person can accept them.
 
 ## How it works, and the traps
 

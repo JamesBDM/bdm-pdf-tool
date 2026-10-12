@@ -2214,7 +2214,7 @@ let defaultCalibration = null;
 // APP VERSION — bump this with every release; it shows in the top bar so
 // users can tell at a glance which build they're running (local vs deployed).
 // ============================================================
-const APP_VERSION = 'v3.44';
+const APP_VERSION = 'v3.45';
 // v3.23 — how round "Rounded" is when the Corners picker turns it on. The
 // Corner Radius box overrides it per markup.
 const DEFAULT_CORNER_RADIUS = 8;
@@ -4338,6 +4338,7 @@ function redrawAnnotations() {
   // Viewport regions go underneath the markups
   drawViewportOverlays(ctx);
   drawGroupPickOverlay(ctx);
+  if (typeof drawAgentReviewOverlay === 'function') drawAgentReviewOverlay(ctx);   // v3.45
   const _hiPkgSet = (typeof highlightTakeoffPkgKey !== 'undefined' && highlightTakeoffPkgKey) ? new Set(_pkgMeasuredItemIds(highlightTakeoffPkgKey)) : null;
   annotations.forEach(ann => {
     if (ann.page !== currentPage) return;
@@ -9531,7 +9532,7 @@ function openPropertiesPanel(forceOpen) {
     const ann = annotations.find(a => a.id === selectedAnnotationId);
     if (ann) {
       panelTitle.textContent = (ann.isBox ? 'Box Measure' : ann.type.charAt(0).toUpperCase()+ann.type.slice(1)) + ' Properties';
-      content.innerHTML = getAnnotationPropertiesHTML(ann);
+      content.innerHTML = agentReviewBannerHTML(ann) + getAnnotationPropertiesHTML(ann);   // v3.45: review banner on agent markups
       maybeOpen();
       attachAnnotationListeners(ann); return;
     }
@@ -15358,7 +15359,6 @@ async function autoDetectScalesFromText() {
   if (Object.keys(pageCalibrations).length > 0) return;
   const myDoc = pdfDoc;
   const calObj = pageCalibrations;   // capture refs so a tab switch mid-scan can't cross-write
-  const common = new Set([1,2,5,10,20,25,50,75,100,125,150,200,250,400,500,750,1000,1250]);
   let applied = 0;
   const counts = {};
   for (let p = 0; p < myDoc.numPages; p++) {
@@ -15367,20 +15367,9 @@ async function autoDetectScalesFromText() {
       const page = await myDoc.getPage(p + 1);
       const tc = await page.getTextContent();
       const text = tc.items.map(it => it.str).join(' ');
-      let n = null;
-      // Prefer an explicit "SCALE 1:N"
-      const mScale = text.match(/scale[^0-9a-z]{0,24}1\s*[:=]\s*(\d{1,4})/i);
-      if (mScale) n = parseInt(mScale[1]);
-      if (!n) {
-        // Otherwise the most frequent common "1:N" on the page
-        const all = [...text.matchAll(/\b1\s*:\s*(\d{1,4})\b/g)]
-          .map(m => parseInt(m[1])).filter(v => common.has(v));
-        if (all.length) {
-          const freq = {};
-          all.forEach(v => freq[v] = (freq[v] || 0) + 1);
-          n = parseInt(Object.entries(freq).sort((a, b) => b[1] - a[1])[0][0]);
-        }
-      }
+      const vp1 = page.getViewport({ scale: 1 });
+      const det = _detectScaleFromText(text, Math.max(vp1.width, vp1.height) * 25.4 / 72);
+      const n = det ? (det.effectiveRatio || det.ratio) : null;   // v3.45: honour "@ A1" on a smaller sheet
       if (n && n > 0 && n <= 2000 && !calObj[p]) {
         calObj[p] = { pixelsPerMm: (72 / 25.4) / n, scale: '1:' + n, auto: true };
         counts['1:' + n] = (counts['1:' + n] || 0) + 1;
@@ -15403,19 +15392,56 @@ async function autoDetectScalesFromText() {
   }
 }
 
+// v3.45 — the title-block scale reader, shared by auto-calibration and the
+// agent API's scale_detect. Prefers an explicit "SCALE 1:N"; otherwise the
+// most frequent common 1:N on the page. Returns { ratio, method, text } or null.
+// Given the sheet's long side in mm, it also reads a paper size off the note:
+// "1:100 @ A1" on a sheet that is actually A3 is 1:200 on THIS page, and the
+// result carries that as effectiveRatio (before v3.45 auto-calibration set
+// 1:100 there and every measurement came out half size).
+const _COMMON_SCALE_RATIOS = new Set([1,2,5,10,20,25,50,75,100,125,150,200,250,400,500,750,1000,1250]);
+const _A_SERIES_LONG_MM = [1189, 841, 594, 420, 297];   // A0–A4
+function _detectScaleFromText(text, pageLongMm) {
+  text = String(text || '');
+  let det = null;
+  const mScale = text.match(/scale[^0-9a-z]{0,24}1\s*[:=]\s*(\d{1,4})/i);
+  if (mScale) det = { ratio: parseInt(mScale[1]), method: 'explicit', text: mScale[0] };
+  else {
+    const all = [...text.matchAll(/\b1\s*:\s*(\d{1,4})\b/g)]
+      .map(m => parseInt(m[1])).filter(v => _COMMON_SCALE_RATIOS.has(v));
+    if (!all.length) return null;
+    const freq = {};
+    all.forEach(v => freq[v] = (freq[v] || 0) + 1);
+    const best = Object.entries(freq).sort((a, b) => b[1] - a[1])[0];
+    det = { ratio: parseInt(best[0]), method: 'frequency', text: '1:' + best[0] + ' ×' + best[1] };
+  }
+  const at = text.match(new RegExp('1\\s*[:=]\\s*' + det.ratio + '\\s*@\\s*A([0-4])\\b', 'i'));
+  if (at) {
+    det.paper = 'A' + at[1];
+    const want = _A_SERIES_LONG_MM[+at[1]];
+    if (pageLongMm > 0 && Math.abs(pageLongMm - want) / want > 0.05)
+      det.effectiveRatio = _snapScaleRatio(det.ratio * want / pageLongMm);
+  }
+  return det;
+}
+
+// Snap a raw 1:N ratio to a common architectural scale when within 3%.
+// v3.9: list widened so odd-but-real scales (1:75, 1:150, 1:300, 1:400…)
+// are recognised instead of being rounded onto a neighbour.
+function _snapScaleRatio(raw) {
+  const scales = [1,2,2.5,5,10,15,20,25,30,40,50,60,75,100,125,150,200,250,300,400,500,600,750,1000,1250,1500,2000,2500,5000];
+  for (const s of scales) {
+    if (Math.abs(raw - s) / s < 0.03) return s;
+  }
+  return raw < 10 ? Math.round(raw * 10) / 10 : Math.round(raw);
+}
+
 function guessScale(pixelDist, mmDist) {
   // Page space is PDF points: 72 pt/inch = 72/25.4 ≈ 2.835 px per paper-mm.
   // At scale 1:S, 1 paper-mm represents S real-mm, so S = mmDist / (pixelDist / (72/25.4)).
   const PT_PER_MM = 72 / 25.4;
   const raw = mmDist / (pixelDist / PT_PER_MM);
-  // Snap to a common architectural scale when within 3%.
-  // v3.9: list widened so odd-but-real scales (1:75, 1:150, 1:300, 1:400…)
-  // are recognised instead of being rounded onto a neighbour.
-  const scales = [1,2,2.5,5,10,15,20,25,30,40,50,60,75,100,125,150,200,250,300,400,500,600,750,1000,1250,1500,2000,2500,5000];
-  for (const s of scales) {
-    if (Math.abs(raw - s) / s < 0.03) return '1:' + s;
-  }
-  return '1:' + (raw < 10 ? Math.round(raw * 10) / 10 : Math.round(raw));
+  return '1:' + _snapScaleRatio(raw);
 }
 
 // v3.9 — apply a calibration worked out from a line the user actually drew.
@@ -24383,6 +24409,913 @@ function autosaveInit() {
   setTimeout(() => { autosaveStartupCheck(); }, 900);
 }
 document.addEventListener('DOMContentLoaded', autosaveInit);
+
+// ============================================================
+// AGENT COMMAND API (v3.45) — window.datum
+// ------------------------------------------------------------
+// A small, schema-checked command layer so an AI agent (or a test, or the
+// Datum Cloud shell) can drive Datum without clicking through the UI.
+//
+//   datum.tools()                → [{ name, description, readOnly, destructive, inputSchema }]
+//   await datum.call(name, args) → { ok:true, result } | { ok:false, error:{ code, message } }
+//   await datum.batch([{ tool, args }, …]) → all-or-nothing, ONE undo step
+//
+// Conventions (modelled on PdfCraft's automation tools):
+//   • Pages are 1-based. Points are page space — PDF points, origin at the
+//     TOP-LEFT of the page as displayed (rotation applied), y downward. The
+//     same space markups are stored in.
+//   • Unknown tools and unknown argument keys are refused, never ignored.
+//   • Nothing throws out of call()/batch(); calls run one at a time.
+//   • A mutating call (or a whole batch) commits ONE history entry, so a
+//     single Ctrl+Z takes it back. A batch that fails part-way is rolled
+//     back completely, calibrations included.
+//
+// Measurement guardrails — the reason this layer exists rather than an agent
+// poking globals directly:
+//   • No quantity is produced on a page whose scale is missing, borrowed from
+//     another page (defaultCalibration), read off the title block, or set by
+//     an agent and not yet checked against a second known dimension — unless
+//     the caller passes allowUnverified:true, and then the result says so.
+//   • A shape whose points fall under two different scales (straddling a
+//     viewport edge) is refused: the label and the takeoff would disagree.
+//   • Polygons must be closed, non-zero and not self-intersecting; every
+//     point must sit on the page.
+//   • Every result carries provenance: which scale, where it came from, and
+//     whether it is trusted.
+//   • Everything an agent draws is tagged ann.agent = { at, review:'pending' },
+//     sits on the "Agent" layer with a dashed outline, and stays pending until
+//     a PERSON accepts it in the Properties panel. There is deliberately no
+//     API tool to accept agent work.
+// ============================================================
+const DATUM_API_VERSION = 1;
+const _API_TOOLS = {};
+let _apiQueue = Promise.resolve();
+let _apiBatchDepth = 0;
+
+function _apiErr(code, message) { const e = new Error(message); e.apiCode = code; return e; }
+function _apiTool(name, def) { _API_TOOLS[name] = def; }
+function _apiNeedDoc() { if (!pdfDoc) throw _apiErr('NO_DOCUMENT', 'No PDF is open. Call doc_open first.'); }
+function _apiPi(page) { return page - 1; }
+
+// ---- argument checking ------------------------------------------------
+// Arg spec types: page · int · num · num+ · str · bool · point · points ·
+// rect · ids · enum (with values) · pages ('all' or [page…]) · obj
+function _apiIsPt(p) { return p && typeof p === 'object' && isFinite(p.x) && isFinite(p.y) && Object.keys(p).every(k => k === 'x' || k === 'y'); }
+function _apiCheckArg(tool, key, spec, v) {
+  const bad = (why) => _apiErr('BAD_ARGS', tool + ': "' + key + '" ' + why);
+  switch (spec.type) {
+    case 'page':
+      if (!Number.isInteger(v) || v < 1) throw bad('must be a page number (1-based integer)');
+      if (pdfDoc && v > pdfDoc.numPages) throw bad('is past the last page (' + pdfDoc.numPages + ')');
+      return v;
+    case 'int': if (!Number.isInteger(v)) throw bad('must be an integer'); return v;
+    case 'num': if (typeof v !== 'number' || !isFinite(v)) throw bad('must be a number'); return v;
+    case 'num+': if (typeof v !== 'number' || !isFinite(v) || !(v > 0)) throw bad('must be a number greater than 0'); return v;
+    case 'str': if (typeof v !== 'string' || !v.length) throw bad('must be a non-empty string'); return v;
+    case 'bool': if (typeof v !== 'boolean') throw bad('must be true or false'); return v;
+    case 'enum': if (!spec.values.includes(v)) throw bad('must be one of: ' + spec.values.join(', ')); return v;
+    case 'point': if (!_apiIsPt(v)) throw bad('must be {x, y}'); return { x: +v.x, y: +v.y };
+    case 'points':
+      if (!Array.isArray(v) || !v.length || !v.every(_apiIsPt)) throw bad('must be an array of {x, y}');
+      if (v.length > 5000) throw bad('has more than 5000 points');
+      return v.map(p => ({ x: +p.x, y: +p.y }));
+    case 'rect':
+      if (!v || typeof v !== 'object' || !['x','y','w','h'].every(k => isFinite(v[k])) || Object.keys(v).length !== 4) throw bad('must be {x, y, w, h}');
+      if (!(v.w > 0 && v.h > 0)) throw bad('must have a positive width and height');
+      return { x: +v.x, y: +v.y, w: +v.w, h: +v.h };
+    case 'ids':
+      if (!Array.isArray(v) || !v.length || !v.every(s => typeof s === 'string' && s)) throw bad('must be a non-empty array of ids');
+      return v.slice();
+    case 'pages':
+      if (v === 'all') return v;
+      if (!Array.isArray(v) || !v.length) throw bad('must be "all" or an array of page numbers');
+      return v.map(p => _apiCheckArg(tool, key, { type: 'page' }, p));
+    case 'obj': if (!v || typeof v !== 'object' || Array.isArray(v)) throw bad('must be an object'); return v;
+  }
+  throw bad('has an unknown type');
+}
+function _apiCheckArgs(tool, def, args) {
+  if (args === undefined || args === null) args = {};
+  if (typeof args !== 'object' || Array.isArray(args)) throw _apiErr('BAD_ARGS', tool + ': arguments must be an object');
+  const spec = def.args || {};
+  const out = {};
+  for (const k of Object.keys(args)) {
+    if (!spec[k]) throw _apiErr('BAD_ARGS', tool + ': unknown argument "' + k + '". Allowed: ' + (Object.keys(spec).join(', ') || 'none'));
+  }
+  for (const [k, s] of Object.entries(spec)) {
+    if (args[k] === undefined) {
+      if (s.required) throw _apiErr('BAD_ARGS', tool + ': "' + k + '" is required');
+      if (s.default !== undefined) out[k] = s.default;
+      continue;
+    }
+    out[k] = _apiCheckArg(tool, k, s, args[k]);
+  }
+  return out;
+}
+function _apiSchema(def) {
+  const props = {}, req = [];
+  const pt = { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' } }, required: ['x', 'y'], additionalProperties: false };
+  for (const [k, s] of Object.entries(def.args || {})) {
+    let js;
+    switch (s.type) {
+      case 'page': js = { type: 'integer', minimum: 1 }; break;
+      case 'int': js = { type: 'integer' }; break;
+      case 'num': js = { type: 'number' }; break;
+      case 'num+': js = { type: 'number', exclusiveMinimum: 0 }; break;
+      case 'str': js = { type: 'string', minLength: 1 }; break;
+      case 'bool': js = { type: 'boolean' }; break;
+      case 'enum': js = { enum: s.values.slice() }; break;
+      case 'point': js = pt; break;
+      case 'points': js = { type: 'array', items: pt, minItems: 1 }; break;
+      case 'rect': js = { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' } }, required: ['x','y','w','h'], additionalProperties: false }; break;
+      case 'ids': js = { type: 'array', items: { type: 'string' }, minItems: 1 }; break;
+      case 'pages': js = { oneOf: [{ const: 'all' }, { type: 'array', items: { type: 'integer', minimum: 1 }, minItems: 1 }] }; break;
+      case 'obj': js = { type: 'object' }; break;
+    }
+    if (s.desc) js.description = s.desc;
+    if (s.default !== undefined) js.default = s.default;
+    props[k] = js;
+    if (s.required) req.push(k);
+  }
+  return { type: 'object', properties: props, required: req, additionalProperties: false };
+}
+
+// ---- page facts -------------------------------------------------------
+const _apiPageSizeCache = new WeakMap();
+async function _apiPageSize(pi) {
+  let m = _apiPageSizeCache.get(pdfDoc);
+  if (!m) { m = {}; _apiPageSizeCache.set(pdfDoc, m); }
+  if (!m[pi]) {
+    const pg = await pdfDoc.getPage(pi + 1);
+    const vp = pg.getViewport({ scale: 1 });
+    m[pi] = { width: vp.width, height: vp.height, rotation: vp.rotation || 0 };
+  }
+  return m[pi];
+}
+async function _apiPageText(pi) {
+  const pg = await pdfDoc.getPage(pi + 1);
+  const vp = pg.getViewport({ scale: 1 });
+  const tc = await pg.getTextContent();
+  const items = [];
+  tc.items.forEach(it => {
+    if (!it.str || !it.str.trim()) return;
+    // Viewport transform applied, so rotated pages come out in displayed space.
+    const tx = pdfjsLib.Util.transform(vp.transform, it.transform);
+    const fh = Math.hypot(tx[2], tx[3]) || it.height || 10;
+    const angle = Math.round(Math.atan2(tx[1], tx[0]) * 180 / Math.PI);
+    items.push({ text: it.str, x: +tx[4].toFixed(2), y: +(tx[5] - fh).toFixed(2),
+                 w: +(it.width || fh * it.str.length * 0.5).toFixed(2), h: +fh.toFixed(2), angle });
+  });
+  return items;
+}
+
+// ---- calibration provenance ------------------------------------------
+// Mirrors _calFor exactly (viewport → page → defaultCalibration) but says
+// WHERE the scale came from and whether a quantity can rest on it.
+function _apiCalInfo(pi, pt) {
+  let cal = null, source = 'none', viewportId = null;
+  if (pt) {
+    for (const v of viewports) {
+      if (v.page === pi && v.rect && pt.x >= v.rect.x && pt.x <= v.rect.x + v.rect.w &&
+          pt.y >= v.rect.y && pt.y <= v.rect.y + v.rect.h) { cal = v; source = 'viewport'; viewportId = v.id; break; }
+    }
+  }
+  if (!cal && pageCalibrations[pi]) { cal = pageCalibrations[pi]; source = 'page'; }
+  if (!cal && defaultCalibration) { cal = defaultCalibration; source = 'borrowed'; }
+  if (!cal) return { calibrated: false, source: 'none', trusted: false, reason: 'This page has no scale. Set one with scale_set, then check it with scale_verify.' };
+  const origin = cal.agent ? 'agent' : (cal.auto ? 'title-block' : 'user');
+  const verified = !!cal.verified;
+  const trusted = source !== 'borrowed' && (verified || origin === 'user');
+  let reason = null;
+  if (source === 'borrowed') reason = 'This page has no scale of its own; Datum is borrowing the last scale set on another page. Set and verify a scale for this page.';
+  else if (!trusted) reason = (origin === 'title-block' ? 'The scale was read off the title block' : 'The scale was set by an agent') + ' and has not been checked against a second known dimension. Call scale_verify.';
+  return { calibrated: true, source, viewportId, scale: cal.scale, pixelsPerMm: cal.pixelsPerMm, origin,
+           verified, verification: cal.verified || null, trusted, reason, _cal: cal };
+}
+function _apiPublicCal(info) { const o = Object.assign({}, info); delete o._cal; return o; }
+function _apiRequireScale(info, allowUnverified) {
+  if (!info.calibrated) throw _apiErr('NOT_CALIBRATED', info.reason);
+  if (!info.trusted && !allowUnverified) throw _apiErr('SCALE_UNVERIFIED', info.reason + ' (Or pass allowUnverified:true to measure anyway — the result will be flagged.)');
+}
+
+// ---- geometry validation ---------------------------------------------
+function _apiSegCross(a, b, c, d) {
+  const o = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  const d1 = o(c, d, a), d2 = o(c, d, b), d3 = o(a, b, c), d4 = o(a, b, d);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+function _apiSelfIntersects(pts) {
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i], b = pts[(i + 1) % n];
+    for (let j = i + 1; j < n; j++) {
+      if (j === i || (j + 1) % n === i || j === (i + 1) % n) continue;   // adjacent edges share a vertex
+      if (_apiSegCross(a, b, pts[j], pts[(j + 1) % n])) return true;
+    }
+  }
+  return false;
+}
+async function _apiCheckOnPage(pi, pts) {
+  const sz = await _apiPageSize(pi);
+  const tol = 1;
+  const off = pts.findIndex(p => p.x < -tol || p.y < -tol || p.x > sz.width + tol || p.y > sz.height + tol);
+  if (off >= 0) throw _apiErr('OUT_OF_PAGE', 'Point ' + (off + 1) + ' (' + pts[off].x.toFixed(1) + ', ' + pts[off].y.toFixed(1) + ') is off the page, which is ' + sz.width.toFixed(1) + ' × ' + sz.height.toFixed(1) + ' pt.');
+  return sz;
+}
+const _API_MEASURE_KINDS = { length: 'measure', polyline: 'polyline', area: 'area' };
+function _apiCheckGeometry(kind, pts) {
+  if (kind === 'length' && pts.length !== 2) throw _apiErr('BAD_GEOMETRY', 'A length takes exactly 2 points (use kind "polyline" for a run).');
+  if (kind === 'polyline' && pts.length < 2) throw _apiErr('BAD_GEOMETRY', 'A polyline needs at least 2 points.');
+  if (kind === 'area') {
+    if (pts.length < 3) throw _apiErr('BAD_GEOMETRY', 'An area needs at least 3 points.');
+    if (!(getPolygonArea(pts) > 1e-6)) throw _apiErr('BAD_GEOMETRY', 'The area polygon has no area (points are in a line or repeated).');
+    if (_apiSelfIntersects(pts)) throw _apiErr('BAD_GEOMETRY', 'The area polygon crosses itself. List the corners in order round the boundary.');
+  } else if (!(_polyPerimeterPx(pts, false) > 0)) {
+    throw _apiErr('BAD_GEOMETRY', 'The line has no length.');
+  }
+}
+// The point Datum's own label uses for a shape (see _measCalPoint)
+function _apiLabelPoint(kind, pts) {
+  if (kind === 'area') return getCentroid(pts);
+  if (kind === 'polyline') return pts[0];
+  return { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+}
+// Measure without writing anything. Throws on any guardrail.
+async function _apiMeasure(pi, kind, pts, allowUnverified) {
+  await _apiCheckOnPage(pi, pts);
+  _apiCheckGeometry(kind, pts);
+  const info = _apiCalInfo(pi, _apiLabelPoint(kind, pts));
+  _apiRequireScale(info, allowUnverified);
+  // The takeoff resolves a shape's scale at its FIRST point; the label at its
+  // midpoint/centroid. If those disagree the two numbers would differ.
+  const other = _apiCalInfo(pi, pts[0]);
+  if (other._cal !== info._cal) throw _apiErr('STRADDLES_SCALES', 'The shape runs across a viewport edge, so parts of it sit under different scales. Split it at the viewport boundary.');
+  const ppm = info.pixelsPerMm;
+  const out = { kind, page: pi + 1, points: pts.length };
+  if (kind === 'area') {
+    out.area_m2 = getPolygonArea(pts) / (ppm * ppm) / 1e6;
+    out.perimeter_m = _polyPerimeterPx(pts, true) / ppm / 1000;
+    out.value = out.area_m2; out.unit = 'm²';
+  } else {
+    out.length_m = _polyPerimeterPx(pts, false) / ppm / 1000;
+    out.value = out.length_m; out.unit = 'm';
+  }
+  out.provenance = {
+    calibration: _apiPublicCal(info),
+    trusted: info.trusted,
+    flagged: !info.trusted,          // measured on an unverified scale because the caller allowed it
+    snapped: false,                   // v1: points are used exactly as given
+    validation: kind === 'area' ? 'closed, non-zero, not self-intersecting, on page' : 'non-zero, on page'
+  };
+  return out;
+}
+
+// ---- tagging + committing --------------------------------------------
+function _apiTag(ann) {
+  ann.agent = { at: new Date().toISOString(), review: 'pending' };
+  if (!ann.layer) ann.layer = 'Agent';
+  return ann;
+}
+function _apiFindAnn(id) {
+  const a = annotations.find(x => x.id === id);
+  if (!a) throw _apiErr('NOT_FOUND', 'No markup with id "' + id + '" in this document.');
+  return a;
+}
+function _apiItem(id) {
+  const it = getTakeoffItem(id);
+  if (!it) throw _apiErr('NOT_FOUND', 'No takeoff item with id "' + id + '".');
+  return it;
+}
+function _apiCompatible(item, ann) {
+  if (item.manual) return false;
+  const lengthLike = item.resultType === 'length' || item.resultType === 'vertical';
+  const areaLike = item.resultType === 'area' || item.resultType === 'volume';
+  return (lengthLike && ['measure','polyline','dimension'].includes(ann.type) && !ann.isShape) ||
+         (areaLike && ann.type === 'area') || (item.resultType === 'count' && ann.type === 'count');
+}
+function _apiStateSnapshot() {
+  return {
+    s: JSON.stringify({ annotations: _annotationsForSnapshot(), measurements, countGroups, takeoffItems,
+                        takeoffZones, takeoffHeadings, viewports, pageCalibrations, defaultCalibration }),
+    selected: selectedAnnotationId
+  };
+}
+function _apiRestore(snap) {
+  const s = JSON.parse(snap.s);
+  annotations = s.annotations; measurements = s.measurements; countGroups = s.countGroups;
+  takeoffItems = s.takeoffItems; takeoffZones = s.takeoffZones; takeoffHeadings = s.takeoffHeadings;
+  viewports = s.viewports; pageCalibrations = s.pageCalibrations || {}; defaultCalibration = s.defaultCalibration || null;
+  selectedAnnotationId = snap.selected;
+}
+function _apiRefreshUI() {
+  const safe = (fn) => { try { fn(); } catch (e) { console.warn('datum api refresh', e); } };
+  safe(rebuildMeasurements);
+  safe(redrawAnnotations);
+  safe(updateCalibrationIndicator);
+  safe(refreshTakeoffPanel);
+  safe(() => openPropertiesPanel());
+}
+// Scales live outside the undo history (as with the Calibrate tool), so a
+// scale-only change marks the document modified without an empty undo step.
+function _apiCommit(noHistory) {
+  if (noHistory) {
+    if (!docModified) { docModified = true; if (typeof renderDocTabs === 'function') renderDocTabs(); }
+    if (typeof autosaveSweepSoon === 'function') autosaveSweepSoon();
+  } else saveToHistory();
+  _apiRefreshUI();
+}
+async function _apiMutate(fn, noHistory) {
+  if (_apiBatchDepth > 0) return await fn();          // the batch commits once at the end
+  const snap = _apiStateSnapshot();
+  _apiBatchDepth++;
+  try {
+    const r = await fn();
+    _apiBatchDepth--;
+    _apiCommit(noHistory);
+    return r;
+  } catch (e) {
+    _apiBatchDepth--;
+    _apiRestore(snap);
+    _apiRefreshUI();
+    throw e;
+  }
+}
+function _apiEnqueue(job) {
+  const p = _apiQueue.then(job, job);
+  _apiQueue = p.catch(() => {});
+  return p;
+}
+function _apiFail(e) {
+  if (!e || !e.apiCode) console.error('datum api', e);
+  return { ok: false, error: { code: (e && e.apiCode) || 'INTERNAL', message: (e && e.message) || String(e) } };
+}
+async function _apiRunOne(name, args) {
+  const def = _API_TOOLS[name];
+  if (!def) throw _apiErr('UNKNOWN_TOOL', 'No tool called "' + name + '". Call datum.tools() for the list.');
+  const a = _apiCheckArgs(name, def, args);
+  if (def.needsDoc !== false) _apiNeedDoc();
+  if (def.readOnly || def.raw) return await def.run(a);
+  return await _apiMutate(() => def.run(a), !!def.noHistory);
+}
+
+// ---- tools: reading ---------------------------------------------------
+_apiTool('app_info', {
+  desc: 'Datum version, API version, coordinate conventions and the open document (if any).',
+  readOnly: true, needsDoc: false, args: {},
+  run: async () => ({
+    app: 'Datum', version: APP_VERSION, api: DATUM_API_VERSION,
+    conventions: { pages: '1-based', units: 'PDF points (1/72 in)', origin: 'top-left of the page as displayed, y down',
+                   quantities: 'metres, square metres; scales are 1:N on true-size sheets' },
+    document: pdfDoc ? { filename: currentFilename, pages: pdfDoc.numPages, currentPage: currentPage + 1, modified: !!docModified } : null,
+    openDocuments: openDocs.length
+  })
+});
+_apiTool('doc_info', {
+  desc: 'Page sizes, rotation, scale (with provenance), viewports and markup counts for each page.',
+  readOnly: true,
+  args: { pages: { type: 'pages', desc: '"all" (default) or a list of page numbers' } },
+  run: async (a) => {
+    const list = (!a.pages || a.pages === 'all') ? Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1) : a.pages;
+    const pages = [];
+    for (const p of list) {
+      const pi = _apiPi(p);
+      const sz = await _apiPageSize(pi);
+      pages.push({
+        page: p, width: +sz.width.toFixed(2), height: +sz.height.toFixed(2), rotation: sz.rotation,
+        paperMm: { w: Math.round(sz.width * 25.4 / 72), h: Math.round(sz.height * 25.4 / 72) },
+        scale: _apiPublicCal(_apiCalInfo(pi, null)),
+        viewports: viewports.filter(v => v.page === pi).map(v => ({ id: v.id, rect: v.rect, scale: v.scale, origin: v.agent ? 'agent' : 'user', verified: !!v.verified })),
+        markups: annotations.filter(x => x.page === pi).length,
+        agentPending: annotations.filter(x => x.page === pi && x.agent && x.agent.review === 'pending').length
+      });
+    }
+    return { filename: currentFilename, pageCount: pdfDoc.numPages, takeoffItems: takeoffItems.length, pages };
+  }
+});
+_apiTool('page_text', {
+  desc: 'Text on a page with positions (page space). Optionally only text overlapping a rectangle — e.g. a title block.',
+  readOnly: true,
+  args: { page: { type: 'page', required: true }, rect: { type: 'rect', desc: 'Only return text overlapping this region' } },
+  run: async (a) => {
+    let items = await _apiPageText(_apiPi(a.page));
+    if (a.rect) { const r = a.rect; items = items.filter(t => t.x < r.x + r.w && t.x + t.w > r.x && t.y < r.y + r.h && t.y + t.h > r.y); }
+    return { page: a.page, items };
+  }
+});
+_apiTool('text_find', {
+  desc: 'Find text across pages (case-insensitive substring of each text run). Returns page + rectangle for each hit.',
+  readOnly: true,
+  args: { query: { type: 'str', required: true }, pages: { type: 'pages' },
+          limit: { type: 'int', default: 50 }, caseSensitive: { type: 'bool', default: false } },
+  run: async (a) => {
+    const list = (!a.pages || a.pages === 'all') ? Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1) : a.pages;
+    const q = a.caseSensitive ? a.query : a.query.toLowerCase();
+    const hits = [];
+    for (const p of list) {
+      const items = await _apiPageText(_apiPi(p));
+      for (const t of items) {
+        if ((a.caseSensitive ? t.text : t.text.toLowerCase()).includes(q)) {
+          hits.push({ page: p, text: t.text, rect: { x: t.x, y: t.y, w: t.w, h: t.h } });
+          if (hits.length >= a.limit) return { hits, truncated: true };
+        }
+      }
+    }
+    return { hits, truncated: false };
+  }
+});
+_apiTool('page_render', {
+  desc: 'Render a page to a PNG (data URL) so an agent can look at it. Pixel = point × scale. Markups are drawn on top unless markups:false.',
+  readOnly: true,
+  args: { page: { type: 'page', required: true }, scale: { type: 'num+', default: 1, desc: '0.1–4; capped so the image stays under ~16 megapixels' },
+          markups: { type: 'bool', default: true }, rect: { type: 'rect', desc: 'Crop to this page-space region' } },
+  run: async (a) => {
+    const pi = _apiPi(a.page);
+    const pg = await pdfDoc.getPage(pi + 1);
+    const base = pg.getViewport({ scale: 1 });
+    let s = Math.min(4, Math.max(0.1, a.scale));
+    const area = (a.rect ? a.rect.w * a.rect.h : base.width * base.height);
+    if (area * s * s > 16e6) s = Math.sqrt(16e6 / area);
+    const vp = pg.getViewport({ scale: s });
+    const full = document.createElement('canvas');
+    full.width = Math.ceil(vp.width); full.height = Math.ceil(vp.height);
+    const ctx = full.getContext('2d');
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, full.width, full.height);
+    await pdfRender(pg, { canvasContext: ctx, viewport: vp, annotationMode: 1 }).promise;
+    if (a.markups) {
+      isBakingAnnotations = true;
+      try {
+        ctx.save(); ctx.setTransform(s, 0, 0, s, 0, 0);
+        annotations.filter(x => x.page === pi).forEach(x => drawAnnotation(ctx, x, false));
+        ctx.restore();
+      } finally { isBakingAnnotations = false; }
+    }
+    let out = full;
+    if (a.rect) {
+      out = document.createElement('canvas');
+      out.width = Math.max(1, Math.round(a.rect.w * s)); out.height = Math.max(1, Math.round(a.rect.h * s));
+      out.getContext('2d').drawImage(full, -a.rect.x * s, -a.rect.y * s);
+      full.width = full.height = 0;
+    }
+    const png = out.toDataURL('image/png');
+    const res = { page: a.page, scale: +s.toFixed(4), width: out.width, height: out.height, origin: a.rect ? { x: a.rect.x, y: a.rect.y } : { x: 0, y: 0 }, png };
+    out.width = out.height = 0;
+    return res;
+  }
+});
+_apiTool('scale_get', {
+  desc: 'The scale that applies at a point (or to the page), where it came from, and whether a quantity can rest on it.',
+  readOnly: true,
+  args: { page: { type: 'page', required: true }, at: { type: 'point', desc: 'Point to resolve (viewports are checked first)' } },
+  run: async (a) => _apiPublicCal(_apiCalInfo(_apiPi(a.page), a.at || null))
+});
+_apiTool('scale_detect', {
+  desc: 'Read the scale note off the page text (e.g. "SCALE 1:100 @ A1"). Warns when the sheet is not printed at the paper size the note names. Does not change anything.',
+  readOnly: true,
+  args: { page: { type: 'page', required: true } },
+  run: async (a) => {
+    const pi = _apiPi(a.page);
+    const text = (await _apiPageText(pi)).map(t => t.text).join(' ');
+    const sz = await _apiPageSize(pi);
+    const longMm = Math.max(sz.width, sz.height) * 25.4 / 72;
+    const det = _detectScaleFromText(text, longMm);
+    if (!det) return { found: false };
+    const out = { found: true, ratio: det.ratio, scale: '1:' + det.ratio, method: det.method, evidence: det.text, warnings: [] };
+    if (det.paper) out.paper = det.paper;
+    if (det.effectiveRatio) {
+      out.effectiveRatio = det.effectiveRatio;
+      out.warnings.push('The note says 1:' + det.ratio + ' at ' + det.paper + ' but this sheet is ' + Math.round(longMm) + ' mm long, so it reads 1:' + det.effectiveRatio + ' on this page.');
+    }
+    if (det.method === 'frequency') out.warnings.push('No explicit "SCALE" label; this is the most common 1:N on the page. Check it.');
+    return out;
+  }
+});
+_apiTool('measure_preview', {
+  desc: 'Measure a length, polyline or area WITHOUT drawing anything. Same guardrails as measure_add.',
+  readOnly: true,
+  args: { page: { type: 'page', required: true }, kind: { type: 'enum', values: ['length', 'polyline', 'area'], required: true },
+          points: { type: 'points', required: true }, allowUnverified: { type: 'bool', default: false } },
+  run: async (a) => _apiMeasure(_apiPi(a.page), a.kind, a.points, a.allowUnverified)
+});
+_apiTool('markup_list', {
+  desc: 'Markups on a page (or every page): id, type, layer, label/text, bounding box, takeoff links and agent review state.',
+  readOnly: true,
+  args: { page: { type: 'page' }, type: { type: 'str' }, agentOnly: { type: 'bool', default: false } },
+  run: async (a) => {
+    const list = annotations.filter(x => (!a.page || x.page === _apiPi(a.page)) && (!a.type || x.type === a.type) && (!a.agentOnly || x.agent));
+    return { markups: list.map(x => ({
+      id: x.id, page: x.page + 1, type: x.type, layer: annLayer(x),
+      label: x.measLabel || undefined, text: x.text || undefined, bbox: _annBounds(x),
+      takeoffItems: annTakeoffIds(x), deduction: x.isDeduction || undefined,
+      agent: x.agent ? { review: x.agent.review, at: x.agent.at } : undefined
+    })) };
+  }
+});
+_apiTool('takeoff_list', {
+  desc: 'Every takeoff item with its live quantity, rate and amount, plus how many of its shapes are still awaiting review or rest on an unverified scale.',
+  readOnly: true,
+  args: { item: { type: 'str', desc: 'Only this item id' } },
+  run: async (a) => {
+    const items = a.item ? [_apiItem(a.item)] : takeoffItems;
+    let total = 0;
+    const rows = items.map(it => {
+      const r = computeTakeoffQty(it);
+      let pending = 0, unverified = 0;
+      // Each open document resolves its shapes against its OWN scales.
+      if (!it.manual) _eachTakeoffDocState(() => annotations.forEach(s => {
+        if (!annLinkedToItem(s, it.id)) return;
+        if (s.agent && s.agent.review === 'pending') pending++;
+        if (it.resultType !== 'count' && s.points && s.points.length && !_apiCalInfo(s.page, s.points[0]).trusted) unverified++;
+      }));
+      total += r.amount;
+      return { id: it.id, name: it.name, type: it.manual ? 'manual' : it.resultType, unit: takeoffItemUnit(it), trade: it.trade || '',
+               qty: r.qty, rate: r.rate, markupPct: parseFloat(it.markup) || 0, amount: r.amount, shapes: r.shapes,
+               uncalibrated: !!r.uncal, needsFactor: !!r.needsFactor, agentPending: pending, unverifiedScale: unverified };
+    });
+    return { items: rows, totalAmount: total };
+  }
+});
+
+// ---- tools: changing things -------------------------------------------
+_apiTool('doc_open', {
+  desc: 'Open a PDF from base64 bytes in a new tab. A Datum-saved PDF reopens with its markups and takeoff live.',
+  raw: true, needsDoc: false,
+  args: { data: { type: 'str', required: true, desc: 'PDF bytes, base64' }, filename: { type: 'str', default: 'document.pdf' } },
+  run: async (a) => {
+    let bin;
+    try { bin = atob(a.data.replace(/^data:[^,]*,/, '')); } catch (e) { throw _apiErr('BAD_ARGS', 'doc_open: "data" is not valid base64'); }
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-') throw _apiErr('BAD_ARGS', 'doc_open: that is not a PDF');
+    await loadPdf(bytes.buffer, a.filename);
+    if (!pdfDoc) throw _apiErr('OPEN_FAILED', 'Datum could not open that PDF.');
+    return { filename: currentFilename, pages: pdfDoc.numPages };
+  }
+});
+_apiTool('scale_set', {
+  noHistory: true,
+  desc: 'Set a scale, either as a ratio (1:N on a true-size sheet) or from two points and the real distance between them. Agent-set scales are UNVERIFIED until scale_verify passes. Like the Calibrate tool, this is not part of Ctrl+Z history.',
+  args: { page: { type: 'page', desc: 'One page (or use pages)' }, pages: { type: 'pages', desc: '"all" or a list of pages' },
+          ratio: { type: 'num+', desc: 'N in 1:N' }, points: { type: 'points', desc: 'Two points across a known dimension' },
+          distanceMm: { type: 'num+', desc: 'Real length between the two points, in mm' } },
+  run: async (a) => {
+    if (!!a.page === !!a.pages) throw _apiErr('BAD_ARGS', 'scale_set: give exactly one of "page" or "pages"');
+    const byRatio = a.ratio !== undefined, byPts = a.points !== undefined || a.distanceMm !== undefined;
+    if (byRatio === byPts) throw _apiErr('BAD_ARGS', 'scale_set: give either "ratio", or "points" + "distanceMm"');
+    let cal;
+    if (byRatio) {
+      cal = { pixelsPerMm: (72 / 25.4) / a.ratio, scale: '1:' + a.ratio };
+    } else {
+      if (!a.points || a.points.length !== 2 || !a.distanceMm) throw _apiErr('BAD_ARGS', 'scale_set: "points" must be two points and "distanceMm" is required');
+      if (!a.page) throw _apiErr('BAD_ARGS', 'scale_set: calibrating from points needs the "page" the points are on');
+      await _apiCheckOnPage(_apiPi(a.page), a.points);
+      const d = Math.hypot(a.points[1].x - a.points[0].x, a.points[1].y - a.points[0].y);
+      if (!(d > 2)) throw _apiErr('BAD_GEOMETRY', 'scale_set: the two points are too close together to calibrate from');
+      cal = { pixelsPerMm: d / a.distanceMm, scale: guessScale(d, a.distanceMm) };
+    }
+    cal.agent = true; cal.setAt = new Date().toISOString();
+    const list = a.page ? [a.page] : (a.pages === 'all' ? Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1) : a.pages);
+    const previous = {};
+    list.forEach(p => { const pi = _apiPi(p); previous[p] = pageCalibrations[pi] ? pageCalibrations[pi].scale : null; pageCalibrations[pi] = Object.assign({}, cal); });
+    if (!defaultCalibration) defaultCalibration = { pixelsPerMm: cal.pixelsPerMm, scale: cal.scale };
+    return { scale: cal.scale, pixelsPerMm: cal.pixelsPerMm, pages: list, previous, verified: false,
+             next: 'Check this scale with scale_verify against a second known dimension before measuring.' };
+  }
+});
+_apiTool('scale_verify', {
+  noHistory: true,
+  desc: 'Check the scale against a SECOND known dimension (not the one used to set it). Within tolerance the scale is marked verified; outside it any earlier verification is withdrawn.',
+  args: { page: { type: 'page', required: true }, points: { type: 'points', required: true, desc: 'Two points across a known dimension' },
+          distanceMm: { type: 'num+', required: true }, tolerancePct: { type: 'num+', default: 1 } },
+  run: async (a) => {
+    const pi = _apiPi(a.page);
+    if (a.points.length !== 2) throw _apiErr('BAD_ARGS', 'scale_verify: "points" must be exactly two points');
+    await _apiCheckOnPage(pi, a.points);
+    const mid = { x: (a.points[0].x + a.points[1].x) / 2, y: (a.points[0].y + a.points[1].y) / 2 };
+    const info = _apiCalInfo(pi, mid);
+    if (!info.calibrated) throw _apiErr('NOT_CALIBRATED', info.reason);
+    if (info.source === 'borrowed') throw _apiErr('NOT_CALIBRATED', 'This page has no scale of its own to verify. Set one with scale_set first.');
+    const d = Math.hypot(a.points[1].x - a.points[0].x, a.points[1].y - a.points[0].y);
+    if (!(d > 2)) throw _apiErr('BAD_GEOMETRY', 'scale_verify: the two points are too close together');
+    const measured = d / info.pixelsPerMm;
+    const errPct = Math.abs(measured - a.distanceMm) / a.distanceMm * 100;
+    const ok = errPct <= a.tolerancePct;
+    const cal = info._cal;
+    if (ok) { cal.verified = { at: new Date().toISOString(), knownMm: a.distanceMm, measuredMm: +measured.toFixed(1), errorPct: +errPct.toFixed(3) }; delete cal.verifyFailed; }
+    else { delete cal.verified; cal.verifyFailed = { at: new Date().toISOString(), knownMm: a.distanceMm, measuredMm: +measured.toFixed(1), errorPct: +errPct.toFixed(3) }; }
+    return { verified: ok, scale: cal.scale, source: info.source, measuredMm: +measured.toFixed(1), knownMm: a.distanceMm,
+             errorPct: +errPct.toFixed(3), tolerancePct: a.tolerancePct,
+             impliedScale: guessScale(d, a.distanceMm),
+             advice: ok ? null : 'The scale and this dimension disagree. Do not measure until a person confirms the scale — the drawing may not be to scale, or one of the dimensions was read wrongly.' };
+  }
+});
+_apiTool('viewport_add', {
+  desc: 'Add a viewport: a region of the page with its own scale (e.g. a 1:20 detail on a 1:100 sheet). Unverified until scale_verify passes inside it.',
+  args: { page: { type: 'page', required: true }, rect: { type: 'rect', required: true }, ratio: { type: 'num+', required: true } },
+  run: async (a) => {
+    const pi = _apiPi(a.page);
+    const r = a.rect;
+    await _apiCheckOnPage(pi, [{ x: r.x, y: r.y }, { x: r.x + r.w, y: r.y + r.h }]);
+    const v = { id: generateId(), page: pi, rect: r, pixelsPerMm: (72 / 25.4) / a.ratio, scale: '1:' + a.ratio, agent: true };
+    viewports.push(v);
+    return { id: v.id, scale: v.scale, verified: false };
+  }
+});
+_apiTool('measure_add', {
+  desc: 'Draw a measurement (length, polyline or area), optionally linked to a takeoff item as a quantity or deduction. Refuses unverified scales unless allowUnverified:true.',
+  args: { page: { type: 'page', required: true }, kind: { type: 'enum', values: ['length', 'polyline', 'area'], required: true },
+          points: { type: 'points', required: true }, label: { type: 'str', desc: 'Name shown with the value, e.g. "Bed 2"' },
+          item: { type: 'str', desc: 'Takeoff item id to feed' }, deduction: { type: 'bool', default: false },
+          zone: { type: 'str', desc: 'Takeoff zone id' }, factorMm: { type: 'num+', desc: 'Height/depth override for vertical/volume items' },
+          color: { type: 'str' }, allowUnverified: { type: 'bool', default: false } },
+  run: async (a) => {
+    const pi = _apiPi(a.page);
+    const m = await _apiMeasure(pi, a.kind, a.points, a.allowUnverified);
+    const type = _API_MEASURE_KINDS[a.kind];
+    const ann = {
+      id: generateId(), type, page: pi, points: a.points.map(p => ({ ...p })), measLabel: a.label || '',
+      color: a.color || toolProperties.color, thickness: toolProperties.thickness, opacity: toolProperties.opacity,
+      lineStyle: toolProperties.lineStyle
+    };
+    if (type === 'area') Object.assign(ann, { label: '', perimLabel: '', fillColor: a.color || toolProperties.fillColor, fillOpacity: toolProperties.fillOpacity, hatch: 'none' });
+    else ann.label = getCalibratedLabel(_polyPerimeterPx(ann.points, false), pi, _apiLabelPoint(a.kind, ann.points));
+    if (a.item) {
+      const it = _apiItem(a.item);
+      if (!_apiCompatible(it, ann)) throw _apiErr('INCOMPATIBLE', 'Item "' + it.name + '" is a ' + (it.manual ? 'manual' : it.resultType) + ' item; a ' + a.kind + ' cannot feed it.');
+      linkShapeToItem(ann, it.id);
+      ann.isDeduction = !!a.deduction;
+    } else if (a.deduction) throw _apiErr('BAD_ARGS', 'measure_add: "deduction" only makes sense with an "item"');
+    if (a.zone) { if (!getTakeoffZone(a.zone)) throw _apiErr('NOT_FOUND', 'No takeoff zone "' + a.zone + '"'); ann.zoneId = a.zone; }
+    if (a.factorMm !== undefined) ann.takeoffFactor = a.factorMm;
+    _apiTag(ann);
+    if (!m.provenance.trusted) ann.agent.unverifiedScale = true;
+    annotations.push(ann);
+    return Object.assign({ id: ann.id }, m);
+  }
+});
+_apiTool('count_add', {
+  desc: 'Drop count markers (one per point) into a named count group, optionally feeding a count takeoff item. Counts need no scale.',
+  args: { page: { type: 'page', required: true }, points: { type: 'points', required: true }, group: { type: 'str', default: 'Default' },
+          item: { type: 'str', desc: 'Count takeoff item id' }, color: { type: 'str' } },
+  run: async (a) => {
+    const pi = _apiPi(a.page);
+    await _apiCheckOnPage(pi, a.points);
+    const it = a.item ? _apiItem(a.item) : null;
+    if (it && it.resultType !== 'count') throw _apiErr('INCOMPATIBLE', 'Item "' + it.name + '" is not a count item.');
+    const grp = _getCountGroup(a.group);
+    if (a.color) grp.color = a.color;
+    const ids = a.points.map(p => {
+      grp.count = (grp.count || 0) + 1;
+      const ann = { id: generateId(), type: 'count', page: pi, points: [{ ...p }], group: a.group, number: grp.count, color: grp.color || toolProperties.color };
+      if (it) linkShapeToItem(ann, it.id);
+      _apiTag(ann);
+      annotations.push(ann);
+      return ann.id;
+    });
+    return { ids, group: a.group, groupCount: grp.count };
+  }
+});
+const _API_MARKUP_TYPES = {
+  cloud: { min: 3 }, polygon: { min: 3 }, polyline: { min: 2 },
+  rectangle: { n: 2 }, highlight: { n: 2 }, ellipse: { n: 2 }, line: { n: 2 }, arrow: { n: 2 },
+  text: { n: 1, text: true }, stamp: { n: 1, text: true }, tick: { n: 1 },
+  callout: { n: 2, text: true }   // [anchor (pointed at), text box top-left]
+};
+const _API_MARKUP_PROPS = ['color','fillColor','fillOpacity','thickness','opacity','lineStyle','hatch','subject','fontSize',
+  'fontWeight','textColor','textAlign','boxW','boxH','boxFill','boxStroke','rotation','stampColor','stampScale',
+  'arrowHead','arrowTail','arrowScale','tickSize','layer','radius'];
+function _apiApplyProps(tool, ann, props) {
+  if (!props) return;
+  for (const [k, v] of Object.entries(props)) {
+    if (!_API_MARKUP_PROPS.includes(k)) throw _apiErr('BAD_ARGS', tool + ': property "' + k + '" is not settable. Allowed: ' + _API_MARKUP_PROPS.join(', '));
+    if (v !== null && typeof v === 'object') throw _apiErr('BAD_ARGS', tool + ': property "' + k + '" must be a plain value');
+    ann[k] = v;
+  }
+}
+_apiTool('markup_add', {
+  desc: 'Add a review markup: cloud, polygon, polyline (plain shape), rectangle, highlight, ellipse, line, arrow, text, stamp, tick, or callout ([anchor, text-box top-left]). Not a measurement — use measure_add for quantities.',
+  args: { page: { type: 'page', required: true }, type: { type: 'enum', values: Object.keys(_API_MARKUP_TYPES), required: true },
+          points: { type: 'points', required: true }, text: { type: 'str' }, props: { type: 'obj', desc: 'Style: ' + _API_MARKUP_PROPS.join(', ') } },
+  run: async (a) => {
+    const pi = _apiPi(a.page);
+    const t = _API_MARKUP_TYPES[a.type];
+    if (t.n && a.points.length !== t.n) throw _apiErr('BAD_GEOMETRY', a.type + ' takes exactly ' + t.n + ' point' + (t.n > 1 ? 's' : ''));
+    if (t.min && a.points.length < t.min) throw _apiErr('BAD_GEOMETRY', a.type + ' needs at least ' + t.min + ' points');
+    if (t.text && !a.text) throw _apiErr('BAD_ARGS', a.type + ' needs "text"');
+    if (!t.text && a.text) throw _apiErr('BAD_ARGS', a.type + ' does not take "text"');
+    await _apiCheckOnPage(pi, a.points);
+    const pts = a.points.map(p => ({ ...p }));
+    const base = { id: generateId(), type: a.type, page: pi, points: pts, color: toolProperties.color,
+                   thickness: toolProperties.thickness, opacity: toolProperties.opacity };
+    let ann;
+    switch (a.type) {
+      case 'polyline': ann = Object.assign(base, { isShape: true, hideLabel: true, label: '', measLabel: '', lineStyle: toolProperties.lineStyle }); break;
+      case 'rectangle': case 'ellipse': case 'polygon':
+        ann = Object.assign(base, { fillColor: toolProperties.fillColor, fillOpacity: toolProperties.fillOpacity, lineStyle: toolProperties.lineStyle, hatch: 'none', subject: '' }); break;
+      case 'highlight': ann = Object.assign(base, { color: '#fbbf24', fillColor: '#fbbf24', fillOpacity: 40, hatch: 'none', subject: '' }); break;
+      case 'line': ann = Object.assign(base, { lineStyle: toolProperties.lineStyle }); break;
+      case 'arrow': ann = Object.assign(base, { lineStyle: toolProperties.lineStyle, arrowScale: toolProperties.arrowScale || 1 }); break;
+      case 'text':
+        ann = Object.assign(base, { text: a.text, textColor: toolProperties.color, fontSize: toolProperties.fontSize || 12,
+          fontFamily: toolProperties.fontFamily || 'Arial', fontWeight: toolProperties.fontWeight, fontStyle: toolProperties.fontStyle }); break;
+      case 'stamp': ann = Object.assign(base, { text: a.text, stampColor: '#E5432E', color: '#E5432E', stampScale: 1, opacity: 85 }); delete ann.thickness; break;
+      case 'tick': ann = Object.assign(base, { color: '#22c55e', tickSize: 24, thickness: 4 }); break;
+      case 'callout':
+        ann = Object.assign(base, { anchor: { ...pts[0] }, textPos: { ...pts[1] }, knees: [], points: [{ ...pts[0] }], text: a.text,
+          fontSize: toolProperties.fontSize || 12, fontFamily: toolProperties.fontFamily || 'Arial', textColor: '#000000',
+          textAlign: 'left', arrowScale: toolProperties.arrowScale || 1, fillColor: '#ffffff', fillOpacity: 100 }); break;
+      default: ann = base;   // cloud
+    }
+    _apiApplyProps('markup_add', ann, a.props);
+    _apiTag(ann);
+    annotations.push(ann);
+    return { id: ann.id, type: ann.type, page: a.page };
+  }
+});
+_apiTool('markup_update', {
+  desc: 'Change a markup\'s points, text or style. Measured shapes are re-checked against the guardrails. The markup goes back to "awaiting review".',
+  args: { id: { type: 'str', required: true }, points: { type: 'points' }, text: { type: 'str' }, label: { type: 'str' },
+          props: { type: 'obj' }, allowUnverified: { type: 'bool', default: false } },
+  run: async (a) => {
+    const ann = _apiFindAnn(a.id);
+    const kind = Object.keys(_API_MEASURE_KINDS).find(k => _API_MEASURE_KINDS[k] === ann.type);
+    const measured = kind && !ann.isShape;
+    if (a.points) {
+      if (ann.type === 'callout' || !Array.isArray(ann.points)) throw _apiErr('UNSUPPORTED', 'markup_update cannot move a ' + ann.type + ' by points yet.');
+      if (a.points.length !== ann.points.length && !['polyline','polygon','cloud','area'].includes(ann.type))
+        throw _apiErr('BAD_GEOMETRY', 'A ' + ann.type + ' keeps ' + ann.points.length + ' point(s).');
+      if (measured) await _apiMeasure(ann.page, kind, a.points, a.allowUnverified);
+      else await _apiCheckOnPage(ann.page, a.points);
+      ann.points = a.points.map(p => ({ ...p }));
+      if (measured && ann.type !== 'area') ann.label = getCalibratedLabel(_polyPerimeterPx(ann.points, false), ann.page, _apiLabelPoint(kind, ann.points));
+    }
+    if (a.text !== undefined) { if (ann.text === undefined) throw _apiErr('BAD_ARGS', 'A ' + ann.type + ' has no text'); ann.text = a.text; }
+    if (a.label !== undefined) ann.measLabel = a.label;
+    _apiApplyProps('markup_update', ann, a.props);
+    ann.agent = Object.assign({}, ann.agent || {}, { at: new Date().toISOString(), review: 'pending', edited: true });
+    return { id: ann.id };
+  }
+});
+_apiTool('markup_delete', {
+  desc: 'Delete markups by id (takeoff links go with them). Undoable with edit_undo or Ctrl+Z.',
+  destructive: true,
+  args: { ids: { type: 'ids', required: true } },
+  run: async (a) => {
+    a.ids.forEach(_apiFindAnn);           // all-or-nothing: fail before removing any
+    const gone = new Set(a.ids);
+    annotations = annotations.filter(x => !gone.has(x.id));
+    measurements = measurements.filter(m => !gone.has(m.id));
+    if (gone.has(selectedAnnotationId)) selectedAnnotationId = null;
+    return { deleted: a.ids.length };
+  }
+});
+_apiTool('takeoff_item_add', {
+  desc: 'Create a takeoff (BOQ) item. Types: length (m), area (m²), vertical (length × heightMm → m²), volume (area × depthMm → m³), count (no.), manual (typed quantity).',
+  args: { name: { type: 'str', required: true }, type: { type: 'enum', values: ['length','area','vertical','volume','count','manual'], required: true },
+          rate: { type: 'num', default: 0 }, factorMm: { type: 'num+', desc: 'Height (vertical) or depth (volume) in mm' },
+          trade: { type: 'str', desc: 'Package path, e.g. "Concrete / Substructure"' }, markupPct: { type: 'num' },
+          unit: { type: 'str', desc: 'Manual items only' }, quantity: { type: 'num', desc: 'Manual items only' }, color: { type: 'str' } },
+  run: async (a) => {
+    const used = takeoffItems.map(t => t.color);
+    const color = a.color || TAKEOFF_COLORS.find(c => !used.includes(c)) || TAKEOFF_COLORS[takeoffItems.length % TAKEOFF_COLORS.length];
+    let item;
+    if (a.type === 'manual') {
+      if (a.factorMm !== undefined) throw _apiErr('BAD_ARGS', 'A manual item takes no factorMm');
+      item = { id: generateId(), name: a.name, manual: true, manualQty: a.quantity || 0, unit: a.unit || 'item', color, trade: a.trade || '', rate: a.rate, markup: a.markupPct || 0 };
+    } else {
+      if (a.unit !== undefined || a.quantity !== undefined) throw _apiErr('BAD_ARGS', 'unit/quantity are for manual items; measured items take their quantity from shapes');
+      if ((a.type === 'vertical' || a.type === 'volume') && !a.factorMm) throw _apiErr('BAD_ARGS', 'A ' + a.type + ' item needs factorMm (' + (a.type === 'vertical' ? 'height' : 'depth') + ' in mm)');
+      item = { id: generateId(), name: a.name, resultType: a.type, color, trade: a.trade || '', rate: a.rate, factor: a.factorMm || 0 };
+      if (a.markupPct !== undefined) item.markup = a.markupPct;
+    }
+    takeoffItems.push(item);
+    return { id: item.id, name: item.name, type: a.type, unit: takeoffItemUnit(item) };
+  }
+});
+_apiTool('takeoff_link', {
+  desc: 'Link existing measurement shapes to a takeoff item (as quantity or deduction).',
+  args: { item: { type: 'str', required: true }, ids: { type: 'ids', required: true }, deduction: { type: 'bool' } },
+  run: async (a) => {
+    const it = _apiItem(a.item);
+    const anns = a.ids.map(_apiFindAnn);
+    const bad = anns.find(x => !_apiCompatible(it, x));
+    if (bad) throw _apiErr('INCOMPATIBLE', 'Markup ' + bad.id + ' (' + bad.type + ') cannot feed a ' + (it.manual ? 'manual' : it.resultType) + ' item.');
+    let linked = 0;
+    anns.forEach(x => {
+      if (linkShapeToItem(x, it.id)) linked++;
+      if (a.deduction !== undefined && it.resultType !== 'count') x.isDeduction = a.deduction;
+    });
+    return { linked, alreadyLinked: anns.length - linked };
+  }
+});
+_apiTool('edit_undo', {
+  desc: 'Undo the last change (the same as Ctrl+Z — one agent call or batch is one step).',
+  raw: true, args: {},
+  run: async () => { const before = historyIndex; undo(); return { undone: historyIndex !== before }; }
+});
+_apiTool('edit_redo', {
+  desc: 'Redo the last undone change.',
+  raw: true, args: {},
+  run: async () => { const before = historyIndex; redo(); return { redone: historyIndex !== before }; }
+});
+
+// ---- the public object ------------------------------------------------
+window.datum = Object.freeze({
+  version: DATUM_API_VERSION,
+  tools() {
+    return Object.entries(_API_TOOLS).map(([name, d]) => ({
+      name, description: d.desc, readOnly: !!d.readOnly, destructive: !!d.destructive, inputSchema: _apiSchema(d)
+    }));
+  },
+  call(name, args) {
+    return _apiEnqueue(async () => {
+      try { return { ok: true, result: await _apiRunOne(name, args) }; }
+      catch (e) { return _apiFail(e); }
+    });
+  },
+  // All-or-nothing. Steps run in order; the first failure rolls every step
+  // back and reports which one failed. A successful batch is ONE undo step.
+  batch(steps) {
+    return _apiEnqueue(async () => {
+      if (!Array.isArray(steps) || !steps.length) return _apiFail(_apiErr('BAD_ARGS', 'batch takes a non-empty array of { tool, args }'));
+      const bad = steps.findIndex(s => !s || typeof s.tool !== 'string' || Object.keys(s).some(k => k !== 'tool' && k !== 'args'));
+      if (bad >= 0) return _apiFail(_apiErr('BAD_ARGS', 'batch step ' + (bad + 1) + ' must be { tool, args }'));
+      const raw = steps.findIndex(s => _API_TOOLS[s.tool] && _API_TOOLS[s.tool].raw);
+      if (raw >= 0) return _apiFail(_apiErr('BAD_ARGS', 'batch step ' + (raw + 1) + ': ' + steps[raw].tool + ' cannot run inside a batch'));
+      const snap = _apiStateSnapshot();
+      const results = [];
+      let mutated = false, historyWanted = false;
+      _apiBatchDepth++;
+      try {
+        for (let i = 0; i < steps.length; i++) {
+          try {
+            const def = _API_TOOLS[steps[i].tool];
+            results.push(await _apiRunOne(steps[i].tool, steps[i].args));
+            if (def && !def.readOnly) { mutated = true; if (!def.noHistory) historyWanted = true; }
+          } catch (e) {
+            _apiBatchDepth--;
+            _apiRestore(snap);
+            _apiRefreshUI();
+            const f = _apiFail(e);
+            f.failedStep = i + 1;
+            f.rolledBack = true;
+            return f;
+          }
+        }
+      } catch (e) { _apiBatchDepth--; _apiRestore(snap); _apiRefreshUI(); return _apiFail(e); }
+      _apiBatchDepth--;
+      if (mutated) _apiCommit(!historyWanted);
+      return { ok: true, results };
+    });
+  }
+});
+
+// ---- people review what agents did -------------------------------------
+function _agentPending(a) { return !!(a && a.agent && a.agent.review === 'pending'); }
+function agentReviewBannerHTML(ann) {
+  if (!_agentPending(ann)) return '';
+  const others = annotations.filter(_agentPending).length - 1;
+  const warn = ann.agent.unverifiedScale ? '<div style="margin-top:4px;color:#b45309">Measured on a scale nobody has verified — check the scale before accepting.</div>' : '';
+  return `<div class="properties-section" style="border-left:3px solid #7c3aed;padding:8px 10px;background:rgba(124,58,237,.08)">
+    <div style="font-size:12px;font-weight:600">Added by an AI agent — awaiting review</div>
+    <div style="font-size:11px;opacity:.8;margin-top:2px">Check the shape and its value on the drawing, then accept it.</div>${warn}
+    <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+      <button onclick="agentAcceptMarkups(['${ann.id}'])" style="padding:5px 10px;font-size:11px;font-weight:600;cursor:pointer">Accept</button>
+      ${others > 0 ? `<button onclick="agentAcceptMarkups(null)" style="padding:5px 10px;font-size:11px;cursor:pointer">Accept all ${others + 1} agent markups</button>` : ''}
+    </div></div>`;
+}
+// ids = null accepts every pending agent markup in this document.
+function agentAcceptMarkups(ids) {
+  const set = ids ? new Set(ids) : null;
+  let n = 0;
+  annotations.forEach(a => {
+    if (!_agentPending(a) || (set && !set.has(a.id))) return;
+    a.agent = Object.assign({}, a.agent, { review: 'accepted', acceptedAt: new Date().toISOString() });
+    if (a.layer === 'Agent') delete a.layer;
+    n++;
+  });
+  if (!n) return;
+  saveToHistory(); redrawAnnotations(); openPropertiesPanel();
+  if (typeof refreshMarkupsList === 'function' && markupsListOpen) refreshMarkupsList();
+  showToast(n === 1 ? 'Agent markup accepted' : n + ' agent markups accepted');
+}
+// Screen-only dashed violet outline round pending agent markups (never baked).
+function drawAgentReviewOverlay(ctx) {
+  if (isBakingAnnotations) return;
+  const pend = annotations.filter(a => a.page === currentPage && _agentPending(a) && annVisible(a));
+  if (!pend.length) return;
+  ctx.save();
+  ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+  ctx.strokeStyle = '#7c3aed';
+  ctx.lineWidth = 1.5 / currentScale;
+  ctx.setLineDash([6 / currentScale, 4 / currentScale]);
+  pend.forEach(a => {
+    const b = _annBounds(a);
+    if (!b) return;
+    const pad = 6 / currentScale;
+    ctx.strokeRect(b.x - pad, b.y - pad, b.w + pad * 2, b.h + pad * 2);
+  });
+  ctx.restore();
+}
 
 </script>
 </body>

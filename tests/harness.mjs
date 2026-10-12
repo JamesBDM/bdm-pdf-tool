@@ -17,7 +17,14 @@ export const REPO = path.join(HERE, '..');
 export const WORK = path.join(HERE, '.work');
 
 const APP = 'BDM-PDF-Markup-Tool.html';
-const CHROMIUM = process.env.CHROMIUM_PATH || '/opt/pw-browsers/chromium';
+// Chromium to drive: $CHROMIUM_PATH, else the first browser found in the
+// usual places (Linux CI image, then Chrome / Edge on Windows).
+const CHROMIUM = process.env.CHROMIUM_PATH || [
+  '/opt/pw-browsers/chromium',
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+].find(p => fs.existsSync(p)) || '/opt/pw-browsers/chromium';
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.pdf': 'application/pdf',
                 '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json' };

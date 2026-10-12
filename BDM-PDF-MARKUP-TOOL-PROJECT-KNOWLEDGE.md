@@ -2223,6 +2223,129 @@ Pre-existing, seen while testing and **not** changed here: with the Text tool, c
 
 James asked for the layout switch not to say "Acrobat style". The user-facing wording is now **Traditional**: the menu-bar pill reads **Datum | Traditional**, the View menu item is **Traditional Layout**, and the tooltip and toast match. Internals are unchanged (`data-ui="acrobat"`, `localStorage 'datum-ui' = 'acrobat'`, `acro*` functions), so anyone already using the layout keeps it. Code comments still say Acrobat, because that's what it's modelled on.
 
+## v3.45 (12 Oct 2026) — Agent command API (`window.datum`) and measurement tests
+
+**Background:** Step 1 of the plan approved after the PdfCraft review (12 Oct 2026). The review concluded:
+- Don't take PdfCraft's code (Rust/egui, 13 days old, renderer unproven on engineering sheets).
+- Do copy its agent-tool design: one strict, schema-checked tool table, read-only/destructive flags, edits held until save, undoable steps.
+- Put guardrails in front of it so an agent cannot produce a quantity on a scale nobody has checked.
+
+Before this, an agent could only drive Datum by poking globals through Playwright `page.evaluate`, the way the datum-markup bake does. Nothing stood between it and `annotations.push`.
+
+### The API
+
+It lives at the end of the main script block, after `autosaveInit`. It has to be in that block because the app state is in top-level `let`s, which are not on `window`. Everything is reached through `window.datum`, which is frozen:
+
+| Call | Returns |
+|---|---|
+| `datum.tools()` | `[{ name, description, readOnly, destructive, inputSchema }]` — JSON schemas with `additionalProperties:false`, ready to hand to an MCP server (Step 2) |
+| `await datum.call(name, args)` | `{ ok:true, result }` or `{ ok:false, error:{ code, message } }`. It never throws. Calls are queued so they never interleave. |
+| `await datum.batch([{ tool, args }, …])` | All or nothing. The first failure rolls every step back (calibrations too) and returns `failedStep` and `rolledBack`. A good batch is **one** history entry. |
+
+**Conventions** (copied from PdfCraft's automation crate):
+- Pages are **1-based**.
+- Points are page space: PDF points, top-left of the page *as displayed*, y down. This is the same space `annotations` use.
+- Unknown tools and unknown argument keys are refused (`UNKNOWN_TOOL`, `BAD_ARGS`), never ignored.
+
+**Error codes:** `NO_DOCUMENT`, `BAD_ARGS`, `NOT_FOUND`, `NOT_CALIBRATED`, `SCALE_UNVERIFIED`, `STRADDLES_SCALES`, `BAD_GEOMETRY`, `OUT_OF_PAGE`, `INCOMPATIBLE`, `UNSUPPORTED`, `OPEN_FAILED`, `INTERNAL`.
+
+**Tools (23):**
+- **Read:**
+  - `app_info`, `doc_info`
+  - `page_text`: text runs with boxes. It uses `pdfjsLib.Util.transform(vp.transform, …)`, so rotated pages come out in displayed space. The older `ensurePageTextItems` doesn't do this.
+  - `text_find`
+  - `page_render`: PNG data URL, optional crop and markups, capped at about 16 MP.
+  - `scale_get`, `scale_detect`
+  - `measure_preview`: a dry run with the same guardrails as `measure_add`.
+  - `markup_list`
+  - `takeoff_list`: `computeTakeoffQty` for each item, plus `agentPending` and `unverifiedScale` counts, each resolved in its own document's state.
+- **Write:**
+  - `doc_open` (base64)
+  - `scale_set`: a ratio, or two points plus `distanceMm`
+  - `scale_verify`, `viewport_add`
+  - `measure_add`: length, polyline or area, with optional item, deduction, zone, factor and label
+  - `count_add`
+  - `markup_add`: cloud, polygon, polyline shape, rectangle, highlight, ellipse, line, arrow, text, stamp, tick, callout. Style comes from a whitelist `props`.
+  - `markup_update`, `markup_delete` (the only one flagged destructive)
+  - `takeoff_item_add`, `takeoff_link`
+  - `edit_undo`, `edit_redo`
+
+**Not included in v1:**
+- **Saving or exporting:** Step 2's MCP server will add it, wrapping `saveProject` / `_buildSavedPdf`.
+- **Snapping:** Step 3. Every result reports `snapped:false`.
+- **Accepting agent work:** deliberately left out (see below).
+
+### Measurement guardrails
+
+These are the point of the layer:
+- **Where every scale comes from.** `_apiCalInfo(pi, pt)` resolves a scale exactly as `_calFor` does (viewport → page → `defaultCalibration`) and also says where it came from:
+  - `source`: `viewport`, `page`, `borrowed` or `none`
+  - `origin`: `user`, `title-block` (the existing `auto:true`) or `agent` (new `agent:true`)
+- **Which scales a quantity can rest on.** A scale is *trusted* if a person set it, or if it has passed `scale_verify`. Without `allowUnverified:true`, `measure_*` refuses:
+  - no scale (`NOT_CALIBRATED`)
+  - a **borrowed** scale. `_calFor` silently falls back to the last calibration from another page, which is the classic way an uncalibrated sheet gets measured.
+  - a title-block auto scale
+  - an agent-set scale that hasn't been verified
+
+  With the override, the result carries `provenance.flagged:true` and the markup gets `agent.unverifiedScale`.
+- **How `scale_verify` works.** It checks a second known dimension. Within `tolerancePct` (default 1%) it writes `cal.verified = {at, knownMm, measuredMm, errorPct}`. Outside it, it *withdraws* any earlier verification and records `verifyFailed`. It refuses on a borrowed scale.
+- **Shapes across a viewport edge.** `STRADDLES_SCALES` refuses a shape whose first point and label point resolve to different scales. `computeTakeoffQty` resolves at `points[0]` while the on-sheet label resolves at the midpoint or centroid (`_measCalPoint`), so a shape across a viewport edge would show one number and bill another. Shapes drawn by hand can still do this; it's a pre-existing quirk, and this check doesn't change it for people.
+- **Geometry checks:**
+  - Every point must be on the page (1 pt tolerance).
+  - A length takes exactly 2 points.
+  - Areas must have at least 3 points, non-zero area, and no self-intersection (`_apiSelfIntersects`).
+
+### Review of agent work
+
+Every markup the API creates or edits gets `ann.agent = { at, review:'pending' }` and goes on layer `Agent`:
+- `drawAgentReviewOverlay` (called from `redrawAnnotations`) draws a dashed violet box round pending agent markups. It is screen-only: it returns early while `isBakingAnnotations`, and the save path draws through `drawAnnotation`, so it is never baked.
+- Selecting one shows a banner at the top of Properties (`agentReviewBannerHTML`), with **Accept** and **Accept all N agent markups**, and a warning if it was measured on an unverified scale.
+- `agentAcceptMarkups(ids|null)` marks them accepted and moves them off the Agent layer, in one undo step.
+- **There is deliberately no API tool to accept**, so an agent can't sign off its own work. The `agent` field is part of the annotation, so it saves, reopens and autosaves with it.
+
+### Undo
+
+- Each mutating call commits once through `saveToHistory()`; a batch commits once at the end.
+- `scale_set` and `scale_verify` are `noHistory`. Scales sit outside the undo history, as with the Calibrate tool, so they mark the document modified and schedule autosave without adding an empty undo step.
+- A failing call or batch restores a snapshot that *does* include `pageCalibrations` / `defaultCalibration`.
+
+### Bug fixed: "1:100 @ A1" on an A3 sheet
+
+The title-block reader moved into `_detectScaleFromText(text, pageLongMm)`, shared by `autoDetectScalesFromText` and `scale_detect`.
+- It now reads the paper size in the note. If the sheet's long side is more than 5% off that A-size, it returns `effectiveRatio` (snapped like `guessScale`).
+- Previously, an A1 set printed to A3 auto-calibrated at 1:100, and every measurement on it came out **half size**. The toast now reads e.g. "1:100 ×1, 1:200 ×1".
+- `guessScale`'s snap list moved into `_snapScaleRatio`, with behaviour unchanged.
+
+### Tests
+
+The tests went from 1 suite area to 3:
+- **`tests/measure.test.mjs`** (44 checks) covers:
+  - geometry: shoelace on concave shapes, open vs closed runs
+  - the 1:N formula and `guessScale`
+  - `_calFor` precedence, including the borrowed fallback
+  - labels and title-block detection, including the A3 case
+  - `computeTakeoffQty` across all item types:
+    - length with markup
+    - area with a deduction, and perimeter counting the opening
+    - assemblies
+    - vertical with a per-shape override
+    - volume through a second link
+    - count with a deduction
+    - a missing factor
+    - manual items, and their exclusion from subtotals
+    - a viewport-scaled shape
+    - an uncalibrated page
+    - a shape filter
+- **`tests/agent-api.test.mjs`** (79 checks) covers every guardrail, batches and rollback, undo, the review banner and accept flow, `doc_open`, and the A3 auto-calibration fix.
+- **Running only some suites:** `npm test -- --only measure,agent` (also `save`).
+- **Finding a browser:** `harness.mjs` now finds Chrome or Edge on Windows when `CHROMIUM_PATH` is unset. The old default was a Linux path.
+- **New fixture:** `titleblock.pdf` (A1 + A3, "SCALE 1:100 @ A1") from `ensureTitleBlock()`.
+
+**Verified:**
+- `npm test`: every suite passes (save-format 33, maths 44, agent API 79) on Chrome on Windows.
+- In the preview (8787), the API opened the title-block set, set and verified 1:100, added a slab area (435.58 m² × $120), a cloud and a callout in one batch, and the three showed dashed outlines. The Properties banner showed; Accept all cleared the outlines and moved them back to Markups.
+- `node check-syntax.js` clean.
+
 ---
 
 ## datum-markup skill — bake step (6 Oct 2026, no app change)

@@ -52,6 +52,26 @@ export async function ensureFixtures(dir, { heavyMb = 12 } = {}) {
   return made;
 }
 
+// v3.45 — two sheets carrying the same "SCALE 1:100 @ A1" note: page 1 is a
+// true A1, page 2 is the same drawing printed on A3 (so it reads 1:200).
+// Used by the agent-API tests for scale detection.
+export async function ensureTitleBlock(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'titleblock.pdf');
+  if (fs.existsSync(file)) return file;
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  for (const size of [A1_LANDSCAPE, [1191, 842]]) {
+    const page = doc.addPage(size);
+    const k = size[0] / A1_LANDSCAPE[0];
+    page.drawText('GROUND FLOOR PLAN', { x: 60 * k, y: size[1] - 80 * k, size: 30 * k, font });
+    page.drawText('SCALE 1:100 @ A1', { x: size[0] - 500 * k, y: 60 * k, size: 24 * k, font });
+    page.drawRectangle({ x: 200 * k, y: 300 * k, width: 800 * k, height: 500 * k, borderWidth: 1, borderColor: rgb(0, 0, 0) });
+  }
+  fs.writeFileSync(file, await doc.save());
+  return file;
+}
+
 // Optional: a set past the old 60MB ceiling, for the capacity check.
 export async function ensureLarge(dir, totalMb) {
   fs.mkdirSync(dir, { recursive: true });
