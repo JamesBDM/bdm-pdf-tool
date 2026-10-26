@@ -2348,6 +2348,20 @@ The tests went from 1 suite area to 3:
 
 ---
 
+## v3.46 (26 Oct 2026) — Eyedropper: match a colour from the page
+
+**Ask:** match line and fill colours by clicking a colour on the page, instead of choosing one.
+
+**What changed:**
+- Every colour swatch strip now starts with an eyedropper button. This covers line colour, fill, text, text box fill and outline, stamp, tick, gradient, and label colours, for both tool defaults and a selected markup. `populateSwatches()` adds it, so any future `.color-swatches[data-target]` row gets one too.
+- `pickColorFromPage(targetId)` uses the browser's native `EyeDropper` where it exists (Chrome and Edge). It shows a magnifier and can sample anything on screen. Elsewhere, `_eyeFallbackPick()` goes into crosshair mode. The next click reads the pixel from the topmost non-transparent canvas under the cursor, so it looks through the transparent markup layer to the drawing. Esc cancels. That click is swallowed so it doesn't also draw or deselect.
+- The picked colour is written to the target `<input type=color>`, which then fires `input` + `change`. The existing bindings apply it and record undo, with no new state paths.
+- A fill picker is disabled while fill is off. In that case its row checkbox gets ticked first, so the matched fill shows straight away.
+
+**Verified:** in the preview (8787) the fallback path sampled a known colour painted on `pdf-canvas` through `annotation-canvas`. That worked for both the Rectangle tool's fill and a selected rectangle's fill. `node check-syntax.js` clean. The native EyeDropper overlay can't be driven from the test pane, so it was not exercised there.
+
+---
+
 ## datum-markup skill — bake step (6 Oct 2026, no app change)
 
 James: *"how come datum mark ups aren't visible on adobe unless i flatten them? bluebeam's markups show up?"* Datum's own Save was fine — every Datum-saved PDF on his machine had `BDMBakedOverlay = 1`. The blank files came from the **datum-markup skill**: `embed()` writes only `/BDMMarkupData` with `BDMBakedOverlay = 0`, so Adobe, Chrome and Bluebeam show the clean drawing until someone opens the file in Datum and presses Save. (Bluebeam markups show because Bluebeam writes real PDF annotations with appearance streams; Datum deliberately doesn't — it paints a full-page overlay image and carries the clean original plus the project inside.)

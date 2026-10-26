@@ -795,6 +795,7 @@ input, select, textarea { font: inherit; color: inherit; }
   border: 1px solid var(--border-color); transition: transform .1s, border-color .1s;
 }
 .color-swatch:hover { transform: scale(1.2); border-color: var(--text-primary); z-index: 1; }
+.color-eyedropper { display: flex; align-items: center; justify-content: center; background: var(--bg-tertiary, transparent); color: var(--text-primary); }
 
 /* RIGHT PANEL */
 #panel {
@@ -2214,7 +2215,7 @@ let defaultCalibration = null;
 // APP VERSION — bump this with every release; it shows in the top bar so
 // users can tell at a glance which build they're running (local vs deployed).
 // ============================================================
-const APP_VERSION = 'v3.45';
+const APP_VERSION = 'v3.46';
 // v3.23 — how round "Rounded" is when the Corners picker turns it on. The
 // Corner Radius box overrides it per markup.
 const DEFAULT_CORNER_RADIUS = 8;
@@ -14104,10 +14105,87 @@ const STANDARD_COLORS = [
   '#008080','#c0c0c0','#808080','#ff9999','#99ccff'
 ];
 
+// v3.46: eyedropper — match a colour by clicking it on the page instead of
+// picking it. Chrome/Edge use the native EyeDropper (samples anything on screen,
+// with a magnifier); other browsers fall back to reading the pixel off the
+// topmost page/markup canvas under the next click.
+function _eyeHex(r, g, b) {
+  return '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
+}
+function _eyeSampleCanvases(x, y) {
+  const els = document.elementsFromPoint(x, y);
+  for (const el of els) {
+    if (el.tagName !== 'CANVAS' || !el.width || !el.height) continue;
+    const r = el.getBoundingClientRect();
+    const px = Math.floor((x - r.left) * el.width / r.width);
+    const py = Math.floor((y - r.top) * el.height / r.height);
+    if (px < 0 || py < 0 || px >= el.width || py >= el.height) continue;
+    try {
+      const d = el.getContext('2d').getImageData(px, py, 1, 1).data;
+      if (d[3] > 16) return _eyeHex(d[0], d[1], d[2]);
+    } catch (_) {}
+  }
+  return null;
+}
+function _eyeFallbackPick() {
+  return new Promise(resolve => {
+    const prevCursor = document.body.style.cursor;
+    document.body.style.cursor = 'crosshair';
+    if (typeof showToast === 'function') showToast('Click a colour on the page to match it — Esc to cancel');
+    const finish = val => {
+      document.body.style.cursor = prevCursor;
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('click', swallow, true);
+      document.removeEventListener('keydown', onKey, true);
+      resolve(val);
+    };
+    const swallow = e => { e.stopPropagation(); e.preventDefault(); document.removeEventListener('click', swallow, true); };
+    const onDown = e => {
+      e.stopPropagation(); e.preventDefault();
+      document.addEventListener('click', swallow, true);
+      finish(_eyeSampleCanvases(e.clientX, e.clientY));
+    };
+    const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); finish(null); } };
+    // Arm on the next tick so the click that opened the eyedropper doesn't sample itself
+    setTimeout(() => {
+      document.addEventListener('pointerdown', onDown, true);
+      document.addEventListener('keydown', onKey, true);
+    }, 0);
+  });
+}
+async function pickColorFromPage(targetId) {
+  let hex = null;
+  if (window.EyeDropper) {
+    try { hex = (await new EyeDropper().open()).sRGBHex; }
+    catch (_) { return; } // user pressed Esc
+  } else {
+    hex = await _eyeFallbackPick();
+  }
+  if (!hex) return;
+  if (/^rgba?\(/i.test(hex)) { const m = hex.match(/\d+/g); hex = _eyeHex(+m[0], +m[1], +m[2]); }
+  const input = document.getElementById(targetId);
+  if (!input) return;
+  // A fill picker is disabled while fill is off — tick its checkbox first so
+  // the matched colour actually shows.
+  if (input.disabled) {
+    const cb = input.parentElement && input.parentElement.querySelector('input[type="checkbox"]');
+    if (cb && !cb.checked) { cb.checked = true; cb.dispatchEvent(new Event('change', { bubbles: true })); }
+  }
+  input.value = hex;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
 function populateSwatches() {
   document.querySelectorAll('.color-swatches[data-target]').forEach(container => {
     container.innerHTML = '';
     const targetId = container.dataset.target;
+    const eye = document.createElement('div');
+    eye.className = 'color-swatch color-eyedropper';
+    eye.title = 'Match a colour — click, then click any colour on the page';
+    eye.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m2 22 1-1h3l9-9"/><path d="M3 21v-3l9-9"/><path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z"/></svg>';
+    eye.addEventListener('click', e => { e.stopPropagation(); pickColorFromPage(targetId); });
+    container.appendChild(eye);
     STANDARD_COLORS.forEach(color => {
       const swatch = document.createElement('div');
       swatch.className = 'color-swatch';
