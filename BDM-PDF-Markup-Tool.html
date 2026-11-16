@@ -1887,7 +1887,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
       <div id="drop-zone">
         <div class="drop-icon"><svg width="80" height="80" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.5"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14,2 14,8 20,8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9,15 12,12 15,15"/></svg></div>
         <div class="drop-title">Open a PDF to get started</div>
-        <div class="drop-sub">Drag and drop a PDF file here, or click to browse</div>
+        <div class="drop-sub">Drag and drop a PDF (or a zip of PDFs) here, or click to browse</div>
         <button class="drop-btn" onclick="openFile()">Browse Files</button>
       </div>
       <div id="canvas-split-row">
@@ -2098,7 +2098,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 <input type="file" id="thumb-insert-input" accept=".pdf" style="display:none" onchange="handleThumbInsert(event)">
 
 <!-- Hidden file inputs -->
-<input type="file" id="pdf-input" accept=".pdf" style="display:none" onchange="handleFileSelect(event)">
+<input type="file" id="pdf-input" accept=".pdf,.zip" style="display:none" onchange="handleFileSelect(event)">
 <input type="file" id="merge-input" accept=".pdf" multiple style="display:none" onchange="handleMergeFiles(event)">
 <input type="file" id="compare-input" accept=".pdf" style="display:none" onchange="handleCompareFile(event)">
 <input type="file" id="rev-input" accept=".pdf" style="display:none" onchange="handleRevisionFile(event)">
@@ -2215,7 +2215,7 @@ let defaultCalibration = null;
 // APP VERSION — bump this with every release; it shows in the top bar so
 // users can tell at a glance which build they're running (local vs deployed).
 // ============================================================
-const APP_VERSION = 'v3.46';
+const APP_VERSION = 'v3.47';
 // v3.23 — how round "Rounded" is when the Corners picker turns it on. The
 // Corner Radius box overrides it per markup.
 const DEFAULT_CORNER_RADIUS = 8;
@@ -2985,6 +2985,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!pdfDoc) return;
     e.preventDefault(); e.stopPropagation();
     document.getElementById('merge-drop-overlay').classList.remove('visible');
+    // A zip dropped on an open document opens its PDFs as tabs rather than merging.
+    const zips = Array.from(e.dataTransfer.files || []).filter(isZipFile);
+    if (zips.length) { zips.forEach(z => openZipFile(z)); return; }
     mergeDroppedFiles(e.dataTransfer.files);
   });
 
@@ -3137,7 +3140,15 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('drop', async (e) => {
     // A dialog on top of the page owns its own drops (e.g. Combine / Split).
     if (currentModal) return;
-    if (!pdfDoc && e.dataTransfer.files[0]?.type === 'application/pdf') {
+    const first = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (first && isZipFile(first)) { e.preventDefault(); await openZipFile(first); return; }
+    if (!pdfDoc && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files') && !first) {
+      // Windows Explorer can't hand over a file dragged from INSIDE a zip folder.
+      e.preventDefault();
+      showToast('Can’t read a file dragged from inside a zip — drag the .zip itself instead');
+      return;
+    }
+    if (!pdfDoc && isPdfFile(first)) {
       e.preventDefault();
       const file = e.dataTransfer.files[0];
       // Try to get a writable handle from the drop (Chrome/Edge). If the browser
@@ -3715,19 +3726,137 @@ function renderDocTabs() {
   if (typeof updateSplitDocSelect === 'function' && splitViewOn) updateSplitDocSelect();
 }
 
+// ============================================================
+// v3.47 — Open PDFs packed inside a .zip (drawing packages, tender sets).
+// A tiny dependency-free zip reader: walks the central directory and inflates
+// with the browser's own DecompressionStream. Handles stored + deflate and
+// ZIP64; encrypted entries and other methods are skipped and reported.
+// ============================================================
+function isPdfFile(f) { return !!f && (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')); }
+function isZipFile(f) {
+  return !!f && (/\.zip$/i.test(f.name || '') || /^application\/(x-)?zip(-compressed)?$/i.test(f.type || ''));
+}
+async function datumReadZipPdfs(buf) {
+  const b = new Uint8Array(buf);
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let eocd = -1;
+  for (let i = b.length - 22; i >= Math.max(0, b.length - 65557); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('this doesn’t look like a zip file');
+  let count = dv.getUint16(eocd + 10, true);
+  let cdOff = dv.getUint32(eocd + 16, true);
+  if (cdOff === 0xFFFFFFFF || count === 0xFFFF) {           // ZIP64
+    const loc = eocd - 20;
+    if (loc >= 0 && dv.getUint32(loc, true) === 0x07064b50) {
+      const z = Number(dv.getBigUint64(loc + 8, true));
+      if (dv.getUint32(z, true) === 0x06064b50) {
+        count = Number(dv.getBigUint64(z + 32, true));
+        cdOff = Number(dv.getBigUint64(z + 48, true));
+      }
+    }
+  }
+  const td = new TextDecoder('utf-8');
+  const pdfs = []; const skipped = [];
+  let p = cdOff;
+  for (let n = 0; n < count && p + 46 <= b.length; n++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    const flags = dv.getUint16(p + 8, true);
+    const method = dv.getUint16(p + 10, true);
+    let csize = dv.getUint32(p + 20, true);
+    const nameLen = dv.getUint16(p + 28, true);
+    const extraLen = dv.getUint16(p + 30, true);
+    const commentLen = dv.getUint16(p + 32, true);
+    let lho = dv.getUint32(p + 42, true);
+    const path = td.decode(b.subarray(p + 46, p + 46 + nameLen)).replace(/\\/g, '/'); // some Windows tools write backslashes
+    // ZIP64 extra field: usize, csize, lho appear only where the 32-bit slot is 0xFFFFFFFF
+    let e = p + 46 + nameLen; const eEnd = e + extraLen;
+    while (e + 4 <= eEnd) {
+      const id = dv.getUint16(e, true), sz = dv.getUint16(e + 2, true);
+      if (id === 0x0001) {
+        let q = e + 4;
+        if (dv.getUint32(p + 24, true) === 0xFFFFFFFF) q += 8;
+        if (csize === 0xFFFFFFFF) { csize = Number(dv.getBigUint64(q, true)); q += 8; }
+        if (lho === 0xFFFFFFFF) { lho = Number(dv.getBigUint64(q, true)); }
+      }
+      e += 4 + sz;
+    }
+    p += 46 + nameLen + extraLen + commentLen;
+    const base = path.split('/').pop();
+    if (!base || !/\.pdf$/i.test(base) || /(^|\/)__MACOSX\//.test(path) || base.startsWith('._')) continue;
+    if (flags & 1) { skipped.push(base + ' (password-protected zip)'); continue; }
+    if (method !== 0 && method !== 8) { skipped.push(base + ' (unsupported compression)'); continue; }
+    if (dv.getUint32(lho, true) !== 0x04034b50) { skipped.push(base + ' (damaged entry)'); continue; }
+    const start = lho + 30 + dv.getUint16(lho + 26, true) + dv.getUint16(lho + 28, true);
+    const raw = b.subarray(start, start + csize);
+    let bytes = null;
+    if (method === 0) bytes = raw.slice();
+    else {
+      try {
+        const ds = new DecompressionStream('deflate-raw');
+        const rs = new ReadableStream({ start(c) { c.enqueue(raw.slice()); c.close(); } });
+        bytes = new Uint8Array(await new Response(rs.pipeThrough(ds)).arrayBuffer());
+      } catch (_) { skipped.push(base + ' (couldn’t decompress)'); continue; }
+    }
+    pdfs.push({ name: base, path, bytes });
+  }
+  pdfs.sort((a, b2) => a.path.localeCompare(b2.path, undefined, { numeric: true, sensitivity: 'base' }));
+  return { pdfs, skipped };
+}
+let _zipPending = null;
+async function openZipFile(file) {
+  const esc = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  let res;
+  try { res = await datumReadZipPdfs(await file.arrayBuffer()); }
+  catch (err) { alert(`Couldn’t open "${file.name}": ${err.message}.`); return; }
+  const skipNote = res.skipped.length ? `\n\nSkipped: ${res.skipped.join(', ')}` : '';
+  if (!res.pdfs.length) { alert(`There are no PDFs inside "${file.name}".${skipNote}`); return; }
+  if (res.pdfs.length === 1) {
+    await loadPdf(res.pdfs[0].bytes.buffer, res.pdfs[0].name);
+    if (res.skipped.length) showToast(`Skipped ${res.skipped.length} file(s) in the zip`);
+    return;
+  }
+  // Several PDFs — let the user pick which to open (each opens in its own tab).
+  _zipPending = res.pdfs;
+  const rows = res.pdfs.map((f, i) =>
+    `<label style="display:flex;gap:8px;align-items:center;padding:4px 2px;cursor:pointer">`
+    + `<input type="checkbox" class="zip-pick" data-i="${i}" checked>`
+    + `<span title="${esc(f.path)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.path)}</span></label>`).join('');
+  const body = `<div style="font-size:12px;margin-bottom:8px">${res.pdfs.length} PDFs in <b>${esc(file.name)}</b>. Each opens in its own tab.`
+    + `<span style="float:right"><a href="#" onclick="document.querySelectorAll('.zip-pick').forEach(c=>c.checked=true);return false">All</a> · `
+    + `<a href="#" onclick="document.querySelectorAll('.zip-pick').forEach(c=>c.checked=false);return false">None</a></span></div>`
+    + `<div style="max-height:50vh;overflow:auto;font-size:13px">${rows}</div>`
+    + (res.skipped.length ? `<div style="font-size:11px;opacity:.7;margin-top:8px">Skipped: ${esc(res.skipped.join(', '))}</div>` : '');
+  showModal('Open from zip', body, [
+    { text: 'Cancel', onclick: 'closeCurrentModal()' },
+    { text: 'Open', class: 'primary', onclick: 'openZipPicked()' }
+  ]);
+}
+async function openZipPicked() {
+  const picks = Array.from(document.querySelectorAll('.zip-pick')).filter(c => c.checked).map(c => +c.dataset.i);
+  const list = _zipPending || [];
+  _zipPending = null;
+  closeCurrentModal();
+  for (const i of picks) { if (list[i]) await loadPdf(list[i].bytes.buffer, list[i].name); }
+}
+// Open whatever was chosen/dropped: a PDF directly, or the PDFs inside a zip.
+async function openPickedFile(file, handle = null) {
+  if (isZipFile(file)) return openZipFile(file);
+  if (isPdfFile(file)) return loadPdf(await file.arrayBuffer(), file.name, handle);
+}
+
 async function openFile() {
   // Prefer the File System Access API (Chrome/Edge): gives us a writable
   // handle so Save can overwrite the original file in place.
   if (typeof window.showOpenFilePicker === 'function') {
     try {
       const [handle] = await window.showOpenFilePicker({
-        types: [{ description: 'PDF files', accept: { 'application/pdf': ['.pdf'] } }],
+        types: [{ description: 'PDF files (or a zip of PDFs)', accept: { 'application/pdf': ['.pdf'], 'application/zip': ['.zip'] } }],
         multiple: false,
         excludeAcceptAllOption: false
       });
       const file = await handle.getFile();
-      const buf = await file.arrayBuffer();
-      await loadPdf(buf, file.name, handle);
+      await openPickedFile(file, handle);
       return;
     } catch (err) {
       if (err && err.name === 'AbortError') return; // user cancelled
@@ -3739,11 +3868,7 @@ async function openFile() {
 }
 function handleFileSelect(event) {
   const file = event.target.files[0];
-  if (file?.type === 'application/pdf') {
-    const reader = new FileReader();
-    reader.onload = (e) => loadPdf(e.target.result, file.name);
-    reader.readAsArrayBuffer(file);
-  }
+  if (file) openPickedFile(file);
   event.target.value = '';
 }
 

@@ -2362,6 +2362,17 @@ The tests went from 1 suite area to 3:
 
 ---
 
+## v3.47 (16 Nov 2026) — Open PDFs from inside a .zip
+
+Drawing packages and tender sets often arrive zipped, and Datum only accepted .pdf.
+
+- **Open** (picker and fallback input), **drag-drop onto the start screen** and **drag-drop onto an open document** now accept a `.zip`.
+- One PDF in the zip opens straight away; several show an "Open from zip" picker (all ticked, All/None links) and each chosen PDF opens in its own tab. A zip dropped on an open document opens tabs; it does **not** merge into the current sheet (dropping PDFs still merges, as before).
+- `datumReadZipPdfs()` is a small dependency-free reader: central directory walk, stored + deflate via the browser's `DecompressionStream('deflate-raw')`, ZIP64 offsets. Encrypted entries / other compression methods are skipped and listed. `__MACOSX/` and `._` files are ignored. Backslash paths (Windows PowerShell `Compress-Archive` writes them) are normalised to `/`.
+- Files opened from a zip have no writable handle, so Save goes to Downloads like any other non-handle open.
+- **Known Windows limit:** dragging a single PDF from *inside* a zip folder in File Explorer hands the browser nothing (Explorer exposes it as a virtual file). The start-screen drop now shows a toast telling the user to drag the .zip itself.
+- PDF type checks on open/drop now also accept a `.pdf` name when the browser reports no MIME type (`isPdfFile`).
+
 ## datum-markup skill — bake step (6 Oct 2026, no app change)
 
 James: *"how come datum mark ups aren't visible on adobe unless i flatten them? bluebeam's markups show up?"* Datum's own Save was fine — every Datum-saved PDF on his machine had `BDMBakedOverlay = 1`. The blank files came from the **datum-markup skill**: `embed()` writes only `/BDMMarkupData` with `BDMBakedOverlay = 0`, so Adobe, Chrome and Bluebeam show the clean drawing until someone opens the file in Datum and presses Save. (Bluebeam markups show because Bluebeam writes real PDF annotations with appearance streams; Datum deliberately doesn't — it paints a full-page overlay image and carries the clean original plus the project inside.)
