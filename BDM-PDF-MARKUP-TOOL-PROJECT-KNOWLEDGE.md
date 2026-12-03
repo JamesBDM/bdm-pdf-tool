@@ -2383,3 +2383,22 @@ James: *"how come datum mark ups aren't visible on adobe unless i flatten them? 
 - Failure (no node / browser / internet, or the save falls back to no-bake for a huge set) leaves the file as `embed()` wrote it and returns the reason; SKILL.md tells the agent to say so on delivery.
 - Verified: skill-built test PDF (cloud, stamp, text, arrow, north symbol, calibrated measure) baked in ~10 s with v3.44 local and live; MuPDF render shows every markup and the 10.58 m label; re-bake reports "already baked"; PDF with no Datum data refused; Python `bake()` returns `(True, msg)` / `(False, reason)`.
 - Repackaged as `datum-markup.skill`; previous build kept as `datum-markup.BACKUP-v3.44.skill`.
+
+---
+
+## datum-markup skill — bake or fail loudly (3 Dec 2026, no app change; bdm-standards 2.5.0)
+
+James sent a skill-built PDF (*Eden Southport - Fire Extinguisher Locations - MARKED UP.pdf*) to a Bluebeam user, who saw no markups. The file had `/BDMMarkupData` with `BDMBakedOverlay = 0`: the bake step never ran. Playwright isn't installed on James's machine, so `bake()` returned `(False, "Playwright is not installed")`. The agent ignored that, and the file still carried its deliverable name. A return value the agent can ignore is not a safeguard. James: *"Make the datum-markup skill fail loudly if the bake step doesn't run."*
+
+**Change (skill only, in `bdm-plugins` → `plugins/bdm-standards/skills/datum-markup`):**
+- `embed()` now **bakes by default** (`bake=True`). If the bake fails it raises **`BakeError`** and renames the output `<name> - UNBAKED (open in Datum and Save).pdf`, so nothing named like a finished deliverable is left behind. Without `output_pdf` it bakes via a temp file and returns the baked bytes. `bake=False` is the explicit opt-out and prints a warning banner.
+- `bake()` now **raises `BakeError`** on failure. It still returns `(True, msg)` on success; `strict=False` keeps the old `(False, reason)` tuple.
+- After datum-bake.js exits 0, the file is re-read and must have `BDMBakedOverlay != 0`. A "success" that didn't bake is an error.
+- New `is_baked(path)`, `assert_baked(*paths)`, and CLI `datum_markup.py --check file.pdf` (exit 2 if unbaked). CLI embed bakes by default (`--no-bake` to skip) and exits 2 on bake failure.
+- Every failure prints a `!!!` banner to stderr with the file and reason. The banner is ASCII-only, so a cp1252 console can't turn the error into a UnicodeEncodeError.
+- Node fallback: new `writeDatumMarkup(src, project, out)` (embed + write + bake, same rename and throw) and `bakeDatumMarkup(path)`. The CLI bakes by default and exits 2 on failure. `embedDatumMarkup` is unchanged as the low-level step.
+- SKILL.md: workflow step 6 is now "embed() bakes, or fails loudly" and says never to catch `BakeError` and carry on. A new step 7 runs `assert_baked()` before delivering. The Baking, Things-that-bite and Delivering sections are updated to match.
+
+**Verified:** 14 Python checks, including under `PYTHONIOENCODING=ascii:strict`. Real failure on this machine (no Playwright) → raises, deliverable name gone, UNBAKED file present, reason in the message. Stubbed success → file kept, `is_baked` true, returned bytes baked, no-output path works. Stubbed "exit 0 but not baked" → raises. `bake=False` writes and warns. `bake()` raises; `strict=False` returns a tuple; input untouched. `assert_baked` names only the unbaked file. `--check` on the Eden file → exit 2. Node: `writeDatumMarkup` with stub pdf-lib → throws BakeError, renames to UNBAKED. **Not verified:** a real successful bake, because Playwright isn't installed here.
+
+Repackaged `datum-markup.skill`; previous build kept as `datum-markup.BACKUP-v3.47.skill`. The project's `datum-markup/` folder now mirrors the plugin copy (it had drifted to LF line endings only).
