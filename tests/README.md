@@ -11,6 +11,9 @@ rests on, and the **agent command API** (`window.datum`) with its guardrails.
 v3.48 adds a **view** suite: sharpness at 100 / 150 / 200% display scaling, the detail
 layer at high zoom, continuous view, snips, photos and print resolution.
 
+The **offline** suite needs internet once: it opens the unmodified app, then restarts the
+browser with the site and all internet names cut off and works on a PDF.
+
 They all drive the real `BDM-PDF-Markup-Tool.html` in a real Chromium.
 
 ## Running them
@@ -25,7 +28,7 @@ npm test
 
 Takes a few minutes. The last line says whether everything passed.
 
-To run only some suites (`save`, `measure`, `agent`, `view`):
+To run only some suites (`save`, `measure`, `agent`, `view`, `offline`):
 
 ```bash
 npm test -- --only measure,agent

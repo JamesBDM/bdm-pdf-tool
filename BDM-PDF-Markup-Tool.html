@@ -1669,6 +1669,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
     </div></div>
     <div class="am"><button onclick="amToggle(this)">Help</button><div class="am-drop">
       <div class="ami" onclick="amClose();showShortcutsHelp()">Keyboard Shortcuts…</div>
+      <div class="ami" onclick="amClose();showOfflineStatus()">Install / work offline&hellip;</div>
       <div class="ami" onclick="amClose();alert('Datum ' + APP_VERSION + ' — PDF markup & measurement for construction teams.\nBuilt in-house at BDM.')">About Datum</div>
     </div></div>
     <div class="m-sep"></div>
@@ -2215,7 +2216,7 @@ let defaultCalibration = null;
 // APP VERSION — bump this with every release; it shows in the top bar so
 // users can tell at a glance which build they're running (local vs deployed).
 // ============================================================
-const APP_VERSION = 'v3.48';
+const APP_VERSION = 'v3.49';
 // v3.23 — how round "Rounded" is when the Corners picker turns it on. The
 // Corner Radius box overrides it per markup.
 const DEFAULT_CORNER_RADIUS = 8;
@@ -17606,6 +17607,56 @@ function _endSaveProgress() {
 // General-purpose toast — previously called behind typeof guards but never
 // defined, so snap/copy/calibration feedback silently vanished.
 function showToast(msg) { showSaveToast(msg); }
+
+// ============================================================
+// INSTALL + OFFLINE (v3.49)
+// ============================================================
+// The installed app used to be a window onto the website: with no internet the
+// page and both PDF libraries were missing, so nothing opened. sw.js now keeps
+// a copy on the computer. Only on the live site, not inside Datum Cloud.
+let _installPrompt = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); _installPrompt = e; });
+window.addEventListener('appinstalled', () => { _installPrompt = null; });
+const _offlineSupported = 'serviceWorker' in navigator && window.top === window && /^https?:$/.test(location.protocol);
+let _offlineError = null;
+if (_offlineSupported) {
+  window.addEventListener('load', async () => {
+    try {
+      const first = !(await navigator.serviceWorker.getRegistration());
+      await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+      await navigator.serviceWorker.ready;
+      // Ask the browser not to clear the copy when the disk gets full.
+      if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+      if (first) showToast('Datum is now stored on this computer and opens without internet');
+    } catch (e) { _offlineError = e; console.warn('Offline copy not available:', e); }
+  });
+}
+async function _offlineReady() {
+  if (!_offlineSupported) return false;
+  const reg = await navigator.serviceWorker.getRegistration().catch(() => null);
+  return !!(reg && reg.active && await caches.match('https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js')
+    && await caches.match(new URL('BDM-PDF-Markup-Tool.html', location.href).href));
+}
+function _installDatum() {
+  const p = _installPrompt; _installPrompt = null;
+  closeCurrentModal();
+  if (p) p.prompt();
+}
+async function showOfflineStatus() {
+  const ready = await _offlineReady();
+  const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  const offline = ready
+    ? '<b>Ready.</b> Datum is stored on this computer. It opens, marks up and saves PDFs without internet, and updates itself when you are back online.'
+    : !_offlineSupported ? '<b>Not available here.</b> Open Datum from its web address or its installed app, not from a saved file.'
+    : '<b>Not ready yet.</b> Stay online for a minute, then look here again.' + (_offlineError ? ' This browser refused to store the copy.' : '');
+  const install = installed
+    ? '<b>Installed.</b> To open PDFs in Datum by double-clicking: Windows Settings &rsaquo; Apps &rsaquo; Default apps, search for <b>.pdf</b> and choose Datum.'
+    : _installPrompt ? '<b>Not installed.</b> Installing gives Datum its own window and Start menu entry, and lets Windows open PDFs with it.'
+    : '<b>Running in a browser tab.</b> In Edge: &hellip; menu &rsaquo; Apps &rsaquo; Install this site as an app. In Chrome: &#8942; menu &rsaquo; Cast, save and share &rsaquo; Install page as app. If it is already installed, open it from the Start menu.';
+  const buttons = [{ text: 'Close', onclick: 'closeCurrentModal()' }];
+  if (!installed && _installPrompt) buttons.push({ text: 'Install Datum', class: 'primary', onclick: '_installDatum()' });
+  showModal('Install / work offline', '<p style="margin:0 0 12px"><span id="offline-state" data-ready="' + ready + '">' + offline + '</span></p><p style="margin:0">' + install + '</p>', buttons);
+}
 
 // ============================================================
 // SAVE / LOAD PROJECT (Bluebeam-style: single PDF file, markups

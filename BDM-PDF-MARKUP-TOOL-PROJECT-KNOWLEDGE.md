@@ -2400,6 +2400,24 @@ Drawing packages and tender sets often arrive zipped, and Datum only accepted .p
 
 ---
 
+## v3.49 (31 Dec 2026) — Works with no internet
+
+**Ask (James):** an option for a permanent Datum on the computer; offline he couldn't open PDFs.
+
+**Cause:** the installed app was only a window onto the website. Nothing was stored on the PC, and pdf.js and pdf-lib came from CDNs on every start.
+
+- **`sw.js`** (new, in the `.gitignore` allow-list) stores the app page, both libraries, the PDF worker, fonts and icons. Existing installs pick it up on their first online open; no reinstall.
+- Online, the live page always wins, so deploys still reach everyone. If the site doesn't answer in 4 s the stored copy opens.
+- Each page version is written to its own `datum-page-<time>` store before the old one is deleted. Don't go back to overwriting in place: after an offline session Chrome often refused it ("Entry already exists") and people would have been left on the old version.
+- `sw.js` needs no change for a normal release. If the pdf.js / pdf-lib / font addresses change in the app, change them in `sw.js` and bump `CACHE`; the offline test fails if they differ.
+- **Help > Install / work offline** shows whether the copy is ready and offers Install.
+- Still needs internet: pdf.js character maps the first time a file needs them, and links to pump data sheets.
+
+**Verified:** `npm test -- --only offline` in Chrome and Edge. Browser restarted with the site stopped and all other hosts unresolvable: opens, draws, marks up and builds the saved PDF. Also: a new release replaces the copy, and dead wifi still opens.
+**Not verified:** double-clicking a PDF in Windows while offline, and an iPad.
+
+---
+
 ## datum-markup skill — bake step (6 Oct 2026, no app change)
 
 James: *"how come datum mark ups aren't visible on adobe unless i flatten them? bluebeam's markups show up?"* Datum's own Save was fine — every Datum-saved PDF on his machine had `BDMBakedOverlay = 1`. The blank files came from the **datum-markup skill**: `embed()` writes only `/BDMMarkupData` with `BDMBakedOverlay = 0`, so Adobe, Chrome and Bluebeam show the clean drawing until someone opens the file in Datum and presses Save. (Bluebeam markups show because Bluebeam writes real PDF annotations with appearance streams; Datum deliberately doesn't — it paints a full-page overlay image and carries the clean original plus the project inside.)
