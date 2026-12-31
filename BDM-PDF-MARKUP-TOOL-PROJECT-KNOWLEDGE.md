@@ -2373,6 +2373,33 @@ Drawing packages and tender sets often arrive zipped, and Datum only accepted .p
 - **Known Windows limit:** dragging a single PDF from *inside* a zip folder in File Explorer hands the browser nothing (Explorer exposes it as a virtual file). The start-screen drop now shows a toast telling the user to drag the .zip itself.
 - PDF type checks on open/drop now also accept a `.pdf` name when the browser reports no MIME type (`isPdfFile`).
 
+## v3.48 (31 Dec 2026) — View clarity: sharp at any display scaling and any zoom
+
+**Ask (James):** review the app and improve it, including the clarity of the image view.
+
+**What was wrong**
+- Page and markup canvases always had one canvas pixel per CSS pixel. `devicePixelRatio` was only used for thumbnails, so the browser stretched every sheet at 125 / 150 / 200% Windows scaling and on iPads.
+- High zoom made the whole sheet one canvas: 803 MB for an A1 at 500%. Past the browser's canvas limit the sheet went blank.
+- Continuous view drew every page up front and after each zoom. Next / Previous, undoing a Cut Content, rotating or opening another file replaced the view with single-page canvases while the mode still said continuous.
+- Photos and scans enlarged past their own resolution were drawn as blocks (pdf.js turns smoothing off).
+- Snips were copies of the screen. Print, flatten and the saved overlay were a flat 144 dpi. Compare overlay was 72 dpi. Print fired after a fixed 0.8 s, loaded or not.
+
+**How it works now** (all under "PAGE RENDERING")
+- **CSS size and pixel size are separate.** Each canvas carries `__px` (canvas pixels per page point) and `__ox/__oy`. Never write `setTransform(currentScale, …)` on a screen canvas: call `_toPageSpace(ctx)`. Never divide by `currentScale` to read pixels: use `_pagePixelsAt()` or `__px`.
+- The page is drawn at 2x the display where memory allows, capped by `VIEW_LIMITS`.
+- **Detail layer:** when the cap makes the page softer than the display, `_syncDetail()` draws just the visible area at full resolution in a `.view-detail` canvas over it (`canvas.__detail`). Same for markups; `redrawAnnotations()` paints the detail when there is one.
+- **Continuous / side by side:** `_buildMultiView()` lays out every page, `_fillPages()` draws those near the screen and frees those far away. `renderPage()` in continuous view goes to `_renderPageInContinuous()`. Side by side now shows markups.
+- `_fillPages` has an `await null` first. Without it a run with nothing to draw finishes before `_fillRun` is assigned and no page is ever drawn again.
+- `snapRectClips` also smooths images 256 px and over; smaller ones keep pdf.js's choice so QR codes stay hard-edged.
+- `_exportScale()` sets output resolution: print 300 dpi at the printed size (shared pixel budget on long jobs), saved overlay and flatten up to 216 dpi, compare overlay up to 216 dpi. Never below 2x, so an A1 overlay is still about 144 dpi.
+- Snips re-render from the PDF at 300 dpi or better, up to `IMAGE_MAX_EDGE`, and work in continuous view.
+- pdf.js character maps (`cMapUrl`) are set, for PDFs whose fonts name a map instead of embedding it.
+
+**Verified:** new `tests/view.test.mjs` (`npm test -- --only view`) at 100 / 150 / 200% scaling, plus save, measure and agent suites. Compared with v3.47 on a real A1 plan and a 3-sheet structural set: redraw times similar, 250% zoom on the plan about 0.6 s against 0.3 s, saved files the same size to within 1%. Strip-built scans show no seams.
+**Not verified:** a real iPad, a real printer, the character maps with a file that needs them.
+
+---
+
 ## datum-markup skill — bake step (6 Oct 2026, no app change)
 
 James: *"how come datum mark ups aren't visible on adobe unless i flatten them? bluebeam's markups show up?"* Datum's own Save was fine — every Datum-saved PDF on his machine had `BDMBakedOverlay = 1`. The blank files came from the **datum-markup skill**: `embed()` writes only `/BDMMarkupData` with `BDMBakedOverlay = 0`, so Adobe, Chrome and Bluebeam show the clean drawing until someone opens the file in Datum and presses Save. (Bluebeam markups show because Bluebeam writes real PDF annotations with appearance streams; Datum deliberately doesn't — it paints a full-page overlay image and carries the clean original plus the project inside.)

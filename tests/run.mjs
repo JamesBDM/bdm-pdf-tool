@@ -2,7 +2,7 @@
 //
 //   npm test                 the standard run (a few minutes)
 //   npm test -- --large 150  also save a 150MB set, to check the ceiling holds
-//   npm test -- --only measure,agent   run just those suites (save, measure, agent)
+//   npm test -- --only measure,agent   run just those suites (save, measure, agent, view)
 //
 import path from 'node:path';
 import { buildAppUnderTest, serve, report, WORK, HERE } from './harness.mjs';
@@ -10,6 +10,7 @@ import { ensureFixtures, ensureLarge, ensureTitleBlock } from './fixtures.mjs';
 import { roundTrip, reopenAndCompatibility, photosAndProjectStream } from './save-format.test.mjs';
 import { measurementMaths } from './measure.test.mjs';
 import { agentApi } from './agent-api.test.mjs';
+import { sharpView } from './view.test.mjs';
 
 const args = process.argv.slice(2);
 const only = args.includes('--only') ? String(args[args.indexOf('--only') + 1] || '').split(',') : null;
@@ -36,6 +37,8 @@ try {
   }
   if (want('measure')) failed += await measurementMaths(server.port, path.join(fixtures, 'plain-8p.pdf'));
   if (want('agent')) failed += await agentApi(server.port, path.join(fixtures, 'plain-8p.pdf'), titleBlock);
+
+  if (want('view')) failed += await sharpView(server.port, path.join(fixtures, 'plain-8p.pdf'), fixtures);
 
   if (largeAt) {
     console.log('\nBuilding a ' + largeAt + 'MB set (this takes a minute)…');

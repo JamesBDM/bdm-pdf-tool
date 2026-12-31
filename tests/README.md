@@ -8,6 +8,9 @@ baked-in copy of itself.
 Since v3.45 there are two more suites: the **measurement and take-off maths** a BOQ
 rests on, and the **agent command API** (`window.datum`) with its guardrails.
 
+v3.48 adds a **view** suite: sharpness at 100 / 150 / 200% display scaling, the detail
+layer at high zoom, continuous view, snips, photos and print resolution.
+
 They all drive the real `BDM-PDF-Markup-Tool.html` in a real Chromium.
 
 ## Running them
@@ -22,7 +25,7 @@ npm test
 
 Takes a few minutes. The last line says whether everything passed.
 
-To run only some suites (`save`, `measure`, `agent`):
+To run only some suites (`save`, `measure`, `agent`, `view`):
 
 ```bash
 npm test -- --only measure,agent

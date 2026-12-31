@@ -2215,7 +2215,7 @@ let defaultCalibration = null;
 // APP VERSION — bump this with every release; it shows in the top bar so
 // users can tell at a glance which build they're running (local vs deployed).
 // ============================================================
-const APP_VERSION = 'v3.47';
+const APP_VERSION = 'v3.48';
 // v3.23 — how round "Rounded" is when the Corners picker turns it on. The
 // Corner Radius box overrides it per markup.
 const DEFAULT_CORNER_RADIUS = 8;
@@ -2838,7 +2838,7 @@ function _textSelHits() {
 function drawTextSelectionOverlay(ctx) {
   if (currentTool !== 'selecttext' || !textSelRect) return;
   ctx.save();
-  ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+  _toPageSpace(ctx);
   ctx.globalAlpha = 1;
   ctx.strokeStyle = '#2E86DE';
   ctx.lineWidth = 1 / currentScale;
@@ -3560,9 +3560,9 @@ async function renderSplitPane() {
   const viewport = page.getViewport({ scale: splitScale });
   const pc = document.getElementById('split-pdf-canvas');
   const ac = document.getElementById('split-ann-canvas');
-  pc.width = ac.width = Math.floor(viewport.width);
-  pc.height = ac.height = Math.floor(viewport.height);
-  const task = pdfRender(page, { canvasContext: pc.getContext('2d'), viewport });
+  const ratio = _viewRatio(viewport.width, viewport.height, VIEW_LIMITS.max, VIEW_LIMITS.over);
+  [pc, ac].forEach(c => _layoutCanvas(c, viewport.width, viewport.height, splitScale, ratio, currentScale));
+  const task = pdfRender(page, { canvasContext: pc.getContext('2d'), viewport: page.getViewport({ scale: splitScale * ratio }) });
   splitRenderTask = task;
   try { await task.promise; } catch (e) { return; } // cancelled by a newer render
   if (seq !== _splitRenderSeq) return;
@@ -3595,7 +3595,7 @@ function drawSplitPaneAnnotations(d, canvas) {
     currentPage = splitPage;
     selectedAnnotationId = null;
     highlightTakeoffItemId = null;
-    ctx.setTransform(splitScale, 0, 0, splitScale, 0, 0);
+    _toPageSpace(ctx);
     for (const ann of annotations) {
       if (ann.page !== splitPage) continue;
       try { drawAnnotation(ctx, ann, false); } catch (e) {}
@@ -4143,6 +4143,20 @@ function snapRectClips(ctx) {
     ctx[name] = function () { complex = true; return orig.apply(null, arguments); };
   });
 
+  // v3.48 - photos and scans. pdf.js switches smoothing OFF for any image drawn
+  // much above its own resolution, which turned site photos and scanned
+  // drawings into visible blocks as you zoomed in, and shrinks large ones with
+  // the browser's lowest-quality filter. Small images keep pdf.js's choice, so
+  // QR codes and pixel logos stay hard-edged.
+  const oDrawImage = ctx.drawImage.bind(ctx);
+  ctx.drawImage = function (img) {
+    if (!ctx.__snapOn || !img || Math.max(img.width || 0, img.height || 0) < 256) return oDrawImage.apply(null, arguments);
+    const on = ctx.imageSmoothingEnabled, q = ctx.imageSmoothingQuality;
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    try { return oDrawImage.apply(null, arguments); }
+    finally { ctx.imageSmoothingEnabled = on; ctx.imageSmoothingQuality = q; }
+  };
+
   ctx.clip = function (rule) {
     // Bail out to the browser unless this is a snappable rectangle: snapping
     // off, a Path2D argument, a curve in the path, or not four corners.
@@ -4192,19 +4206,419 @@ function pdfRender(page, params) {
   } catch (e) { /* snapping is a nicety — never let it stop a render */ }
   const task = page.render(params);
   if (ctx && ctx.__snapInstalled) {
-    const off = () => { ctx.__snapOn = false; };
+    // Only the latest render may switch it off: a cancelled one settles after
+    // its replacement has already started on the same canvas.
+    ctx.__snapTask = task;
+    const off = () => { if (ctx.__snapTask === task) ctx.__snapOn = false; };
     task.promise.then(off, off);
   }
   return task;
 }
 
 // ============================================================
+// SHARP VIEW (v3.48)
+// ============================================================
+// Until v3.48 a page was drawn with ONE canvas pixel per CSS pixel. On a
+// screen at 125-200% Windows scaling, or any iPad, the browser then stretched
+// that small picture up, so every sheet looked soft; and at 100% scaling the
+// fine text and hatching on a fitted A1 clogged up, because nothing thinner
+// than a whole pixel could be drawn.
+//
+// Now each canvas carries its own backing resolution:
+//   __px     backing pixels per PAGE unit (the only scale drawing code needs)
+//   __cssW/H its CSS size when laid out, and __cssAt the zoom that was for
+//   __ox/oy  backing-pixel offset, for a canvas that covers part of a page
+//
+// _viewRatio() picks the resolution: twice the display's own where there is
+// room (the browser averages it down - that is what keeps dimension text
+// legible at fit-to-width), otherwise exactly the display's. When even that
+// would be too big for one canvas (an A1 at high zoom), the page canvas is
+// capped and a DETAIL canvas covering just the visible part is laid over it
+// at full resolution. See "detail layers" below.
+const _VIEW_IOS = /iP(ad|hone|od)/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const VIEW_LIMITS = {
+  max:     _VIEW_IOS ? 12e6 : 24e6,   // most pixels in one page canvas
+  over:    _VIEW_IOS ? 6e6  : 16e6,   // oversample only below this
+  multi:   _VIEW_IOS ? 6e6  : 12e6,   // per page, continuous / side-by-side
+  annOver: _VIEW_IOS ? 4e6  : 8e6,    // markup layer (repainted on every drag)
+  edge:    _VIEW_IOS ? 8192 : 16384   // longest side a browser will allocate
+};
+function _displayRatio() { return Math.max(0.5, window.devicePixelRatio || 1); }
+function _viewRatio(cssW, cssH, maxPx, overPx) {
+  const d = _displayRatio(), area = cssW * cssH, edge = Math.max(cssW, cssH);
+  const fits = (r, px) => area * r * r <= px && edge * r <= VIEW_LIMITS.edge;
+  if (d < 2 && fits(d * 2, overPx)) return d * 2;
+  if (fits(d, maxPx)) return d;
+  return Math.min(Math.sqrt(maxPx / area), VIEW_LIMITS.edge / edge);
+}
+
+// Lay a canvas out for a page shown at cssW x cssH. The CSS size is derived
+// back from the whole-pixel backing size, so the browser never resamples by a
+// fraction of a pixel. alloc=false reserves the space without the memory.
+function _layoutCanvas(c, cssW, cssH, cssScale, ratio, zoom, alloc) {
+  const W = Math.max(1, Math.floor(cssW * ratio)), H = Math.max(1, Math.floor(cssH * ratio));
+  c.width = alloc === false ? 0 : W; c.height = alloc === false ? 0 : H;
+  c.__px = cssScale * ratio; c.__ox = 0; c.__oy = 0;
+  c.__cssW = W / ratio; c.__cssH = H / ratio; c.__cssAt = zoom;
+  _stretchCanvas(c);
+}
+function _stretchCanvas(c) {
+  if (!c.__cssW) return;
+  const k = currentScale / c.__cssAt;
+  c.style.width = (c.__cssW * k) + 'px'; c.style.height = (c.__cssH * k) + 'px';
+  if (c.__isDetail) { c.style.left = (c.__cssX * k) + 'px'; c.style.top = (c.__cssY * k) + 'px'; }
+}
+// Copy a finished off-screen render into the canvas on the page in one step.
+// The element itself stays, so its listeners and id do too.
+function _adoptCanvas(dst, src, cssW, cssH, cssScale, ratio, zoom) {
+  _layoutCanvas(dst, cssW, cssH, cssScale, ratio, zoom);
+  dst.getContext('2d').drawImage(src, 0, 0);
+  src.width = src.height = 0;
+}
+
+// Put a canvas context into page space. Uses the resolution the canvas was
+// really drawn at, not currentScale, so a repaint in the middle of a zoom
+// (while the canvas is still stretched) lands in the right place.
+function _toPageSpace(ctx) {
+  const c = ctx.canvas, k = c.__px || currentScale;
+  ctx.setTransform(k, 0, 0, k, -(c.__ox || 0), -(c.__oy || 0));
+}
+
+// Cut Content paints onto the page itself so it truly covers what's below.
+function _paintCutContent(ctx, pageIdx, k, ox, oy) {
+  annotations.forEach(ann => {
+    if (ann.type !== 'cutcontent' || ann.page !== pageIdx || !ann.points || ann.points.length !== 2) return;
+    const [p1, p2] = ann.points;
+    ctx.save();
+    ctx.setTransform(k, 0, 0, k, -(ox || 0), -(oy || 0));
+    ctx.fillStyle = 'white'; ctx.globalAlpha = 1;
+    ctx.fillRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y);
+    ctx.restore();
+  });
+}
+
+// Paint one page's markups with no live overlays - for the pages in
+// continuous view that aren't the one being worked on.
+function _paintPageMarkups(canvas, pageIdx, keepPixels) {
+  if (!canvas || !canvas.width) return;
+  const ctx = canvas.getContext('2d');
+  if (!keepPixels) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+  annotations.forEach(ann => {
+    if (ann.page !== pageIdx) return;
+    ctx.save();
+    _toPageSpace(ctx);
+    drawAnnotation(ctx, ann, false);
+    ctx.restore();
+  });
+}
+// The page being worked on has changed: put the old one back to plain markups.
+function _leavePage(idx) {
+  const c = document.querySelector(`#canvas-container .continuous-page[data-page-idx="${idx}"] .page-ann-canvas`);
+  if (c) { _dropDetail(c); _paintPageMarkups(c, idx); }
+}
+function _repaintOtherPages() {
+  if (pageViewMode !== 'continuous') return;
+  document.querySelectorAll('#canvas-container .continuous-page').forEach(div => {
+    const idx = parseInt(div.dataset.pageIdx, 10);
+    if (idx !== currentPage) _paintPageMarkups(div.querySelector('.page-ann-canvas'), idx);
+  });
+}
+
+// ---- detail layers ---------------------------------------------------------
+// base.__detail is a pointer-transparent canvas covering the visible part of
+// the page plus a margin. The page one is re-rendered shortly after scrolling
+// stops; the markup one is cheap, so it follows the scroll directly. While a
+// markup detail exists the full-page markup canvas is blank and only takes
+// input - drawing both would double up every translucent fill.
+let _detailTimer = null, _detailTask = null, _detailSeq = 0;
+
+function _dropDetail(base) {
+  if (!base || !base.__detail) return false;
+  const d = base.__detail;
+  base.__detail = null; d.remove(); d.width = d.height = 0;
+  return true;
+}
+
+// Visible part of a canvas, in its own CSS pixels, grown by `grow` of itself.
+function _visibleRect(base, grow) {
+  const w = document.getElementById('canvas-wrapper').getBoundingClientRect(), b = base.getBoundingClientRect();
+  const x1 = Math.max(0, w.left - b.left), y1 = Math.max(0, w.top - b.top);
+  const x2 = Math.min(b.width, w.right - b.left), y2 = Math.min(b.height, w.bottom - b.top);
+  if (x2 - x1 < 1 || y2 - y1 < 1) return null;
+  const gx = (x2 - x1) * grow, gy = (y2 - y1) * grow;
+  const l = Math.max(0, x1 - gx), t = Math.max(0, y1 - gy);
+  return { x: l, y: t, w: Math.min(b.width, x2 + gx) - l, h: Math.min(b.height, y2 + gy) - t };
+}
+function _detailCovers(d, rect) {
+  return d.__cssAt === currentScale && d.__px === currentScale * _displayRatio() &&
+    rect.x >= d.__cssX - 1 && rect.y >= d.__cssY - 1 &&
+    rect.x + rect.w <= d.__cssX + d.__cssW + 1 && rect.y + rect.h <= d.__cssY + d.__cssH + 1;
+}
+function _newDetail(rect, z) {
+  const r = _displayRatio(), c = document.createElement('canvas');
+  c.className = 'view-detail';
+  c.__isDetail = true;
+  c.__ox = Math.floor(rect.x * r); c.__oy = Math.floor(rect.y * r);
+  c.width = Math.max(1, Math.ceil(rect.w * r)); c.height = Math.max(1, Math.ceil(rect.h * r));
+  c.__px = currentScale * r; c.__cssAt = currentScale;
+  c.__cssX = c.__ox / r; c.__cssY = c.__oy / r;
+  c.__cssW = c.width / r; c.__cssH = c.height / r;
+  c.style.cssText = 'position:absolute;pointer-events:none;' + (z ? 'z-index:' + z + ';' : '');
+  _stretchCanvas(c);
+  return c;
+}
+
+function _activePageCanvases() {
+  const ann = getActiveAnnotationCanvas();
+  if (!ann) return null;
+  const pdf = pageViewMode === 'single' ? document.getElementById('pdf-canvas')
+                                        : ann.parentElement.querySelector('canvas');
+  return pdf && pdf !== ann ? { pdf, ann } : null;
+}
+
+function _syncDetail() {
+  if (!pdfDoc || pageViewMode === 'sidebyside' || currentScale !== renderedScale) return;
+  const act = _activePageCanvases();
+  const capped = c => c && c.width > 1 && c.__px < currentScale * _displayRatio() * 0.995;
+  const z = pageViewMode === 'single';
+
+  // Markups: only the page being worked on.
+  document.querySelectorAll('#canvas-container canvas').forEach(c => {
+    if (!c.__detail || !c.__isMarkup || (act && c === act.ann)) return;
+    _dropDetail(c);
+    _paintPageMarkups(c, parseInt(c.dataset.pageIdx, 10));
+  });
+  if (act) {
+    act.ann.__isMarkup = true;
+    if (capped(act.ann)) {
+      const vis = _visibleRect(act.ann, 0);
+      if (vis && !(act.ann.__detail && _detailCovers(act.ann.__detail, vis))) {
+        const d = _newDetail(_visibleRect(act.ann, 0.25), z ? 2 : 0);
+        _dropDetail(act.ann);
+        const bctx = act.ann.getContext('2d');
+        bctx.setTransform(1, 0, 0, 1, 0, 0);
+        bctx.clearRect(0, 0, act.ann.width, act.ann.height);
+        act.ann.after(d); act.ann.__detail = d;
+        redrawAnnotations();
+      }
+    } else if (_dropDetail(act.ann)) redrawAnnotations();
+  }
+
+  // Page content: every capped page on screen.
+  const jobs = [];
+  const bases = z ? (act ? [[act.pdf, currentPage]] : [])
+    : Array.from(document.querySelectorAll('#canvas-container .continuous-page'))
+        .map(div => [div.querySelector('canvas'), parseInt(div.dataset.pageIdx, 10)]);
+  bases.forEach(([base, idx]) => {
+    const vis = capped(base) ? _visibleRect(base, 0) : null;
+    if (!vis) { _dropDetail(base); return; }
+    const d = base.__detail;
+    if (!(d && d.__rev === base.__rev && _detailCovers(d, vis))) jobs.push([base, idx]);
+  });
+  if (_detailTimer) { clearTimeout(_detailTimer); _detailTimer = null; }
+  if (jobs.length) _detailTimer = setTimeout(() => { _detailTimer = null; _renderDetails(jobs, z); }, 90);
+}
+
+async function _renderDetails(jobs, z) {
+  const seq = ++_detailSeq, scale = currentScale, doc = pdfDoc;
+  if (_detailTask) { try { _detailTask.cancel(); } catch (e) {} _detailTask = null; }
+  try {
+    for (const [base, idx] of jobs) {
+      const page = await doc.getPage(idx + 1);
+      const live = () => seq === _detailSeq && scale === currentScale && doc === pdfDoc && base.isConnected;
+      if (!live()) return;
+      const rect = _visibleRect(base, 0.25);
+      if (!rect) continue;
+      const d = _newDetail(rect, z ? 1 : 0);
+      d.__rev = base.__rev;
+      const ctx = d.getContext('2d');
+      const task = pdfRender(page, { canvasContext: ctx,
+        viewport: page.getViewport({ scale: d.__px, offsetX: -d.__ox, offsetY: -d.__oy }) });
+      _detailTask = task;
+      await task.promise;
+      if (_detailTask === task) _detailTask = null;
+      if (!live()) { d.width = d.height = 0; return; }
+      _paintCutContent(ctx, idx, d.__px, d.__ox, d.__oy);
+      _dropDetail(base);
+      base.after(d); base.__detail = d;
+    }
+  } catch (err) {
+    if (!err || err.name !== 'RenderingCancelledException') console.warn('Detail render failed:', err);
+  }
+}
+
+// The sharpest rendered copy of the page under a point, for the tools that
+// read pixels (line snap). x_canvas = x_page * k - ox.
+function _pagePixelsAt(pagePt) {
+  const act = _activePageCanvases();
+  if (!act || !act.pdf.width || !act.pdf.__px) return null;
+  const d = act.pdf.__detail;
+  if (d && d.width && d.__rev === act.pdf.__rev) {
+    const x = pagePt.x * d.__px - d.__ox, y = pagePt.y * d.__px - d.__oy, m = 40 * _displayRatio();
+    if (x > m && y > m && x < d.width - m && y < d.height - m) return { canvas: d, k: d.__px, ox: d.__ox, oy: d.__oy };
+  }
+  return { canvas: act.pdf, k: act.pdf.__px, ox: 0, oy: 0 };
+}
+
+// ---- multi-page views ------------------------------------------------------
+// Continuous and side-by-side lay every page out at its true size but only
+// draw the ones near the screen, and let go of ones left far behind. Before
+// v3.48 a 60-sheet set drew all 60 up front, and again after every zoom.
+let _fillRun = null, _fillAgain = false, _fillTask = null, _viewDoc = null, _pageRev = 0;
+
+function _pageKey(div) { return currentScale + '|' + _displayRatio() + '|' + (div.__rev || 0); }
+function _nextPageToPaint() {
+  if (zoomDebounceTimer || pageViewMode === 'single' || _viewDoc !== pdfDoc) return null;
+  const w = document.getElementById('canvas-wrapper').getBoundingClientRect();
+  if (!w.height) return null;
+  const mid = w.top + w.height / 2;
+  let best = null, bestD = Infinity;
+  document.querySelectorAll('#canvas-container .continuous-page').forEach(div => {
+    const b = div.getBoundingClientRect();
+    const gap = Math.max(0, b.top - w.bottom, w.top - b.bottom);
+    if (gap > w.height * 3) {
+      if (div.__key) {
+        div.__key = null;
+        div.querySelectorAll('canvas').forEach(c => { _dropDetail(c); if (!c.__isDetail) c.width = c.height = 0; });
+      }
+      return;
+    }
+    if (gap > w.height || div.__key === _pageKey(div) || div.__failed === _pageKey(div)) return;
+    const d = gap * 10 + Math.abs((b.top + b.bottom) / 2 - mid);
+    if (d < bestD) { bestD = d; best = div; }
+  });
+  return best;
+}
+async function _paintViewPage(div) {
+  const key = _pageKey(div), idx = parseInt(div.dataset.pageIdx, 10), doc = pdfDoc, scale = currentScale;
+  try {
+    const page = await doc.getPage(idx + 1);
+    const half = pageViewMode === 'sidebyside', cssScale = half ? scale * 0.5 : scale;
+    const vp = page.getViewport({ scale: cssScale });
+    const r = _viewRatio(vp.width, vp.height, VIEW_LIMITS.multi, VIEW_LIMITS.multi);
+    const off = document.createElement('canvas');
+    off.width = Math.max(1, Math.floor(vp.width * r)); off.height = Math.max(1, Math.floor(vp.height * r));
+    const task = pdfRender(page, { canvasContext: off.getContext('2d'), viewport: page.getViewport({ scale: cssScale * r }) });
+    _fillTask = task;
+    await task.promise;
+    _fillTask = null;
+    if (!div.isConnected || scale !== currentScale || doc !== pdfDoc || key !== _pageKey(div)) { off.width = off.height = 0; return; }
+    const pdfCanvas = div.querySelector('canvas'), annCanvas = div.querySelector('.page-ann-canvas');
+    _adoptCanvas(pdfCanvas, off, vp.width, vp.height, cssScale, r, scale);
+    pdfCanvas.__rev = ++_pageRev;
+    _paintCutContent(pdfCanvas.getContext('2d'), idx, pdfCanvas.__px);
+    if (annCanvas) {
+      _dropDetail(annCanvas);
+      _layoutCanvas(annCanvas, vp.width, vp.height, cssScale, _viewRatio(vp.width, vp.height, VIEW_LIMITS.multi, VIEW_LIMITS.annOver), scale);
+      if (idx === currentPage) redrawAnnotations(); else _paintPageMarkups(annCanvas, idx);
+    } else {
+      _paintPageMarkups(pdfCanvas, idx, true);   // side-by-side is a preview: markups go straight on
+    }
+    div.style.width = pdfCanvas.style.width;
+    div.__key = key;
+  } catch (err) {
+    _fillTask = null;
+    if (err && err.name === 'RenderingCancelledException') return;
+    div.__failed = key;                          // don't retry a broken page forever
+    console.warn('Could not draw page ' + (idx + 1) + ':', err);
+  }
+}
+function _fillPages() {
+  if (_fillRun) { _fillAgain = true; return _fillRun; }
+  _fillRun = (async () => {
+    // Yield first: with nothing to draw this would finish before _fillRun is
+    // assigned, leaving a finished run latched and no page ever drawn again.
+    await null;
+    try {
+      do {
+        _fillAgain = false;
+        let div;
+        while ((div = _nextPageToPaint())) await _paintViewPage(div);
+      } while (_fillAgain);
+    } finally { _fillRun = null; }
+    _syncDetail();
+  })();
+  return _fillRun;
+}
+
+// A page asked for by number while continuous view is up. Used to rebuild the
+// single-page canvas underneath it, which left the view half-switched and
+// markups undrawable (next/previous page, undoing a Cut Content, rotating).
+async function _renderPageInContinuous(pageNum) {
+  const pages = () => document.querySelectorAll('#canvas-container .continuous-page');
+  if (_viewDoc !== pdfDoc || !pages().length) { await renderContinuousView(); return; }
+  pages().forEach(div => { div.__rev = (div.__rev || 0) + 1; });
+  redrawAnnotations();
+  updateThumbnailHighlight();
+  await _fillPages();
+}
+
+// Scroll, pane resize and moving the window to a different monitor.
+let _viewRaf = null, _lastRatio = 0;
+function _onViewMoved() {
+  if (_viewRaf) return;
+  _viewRaf = requestAnimationFrame(() => {
+    _viewRaf = null;
+    if (!pdfDoc) return;
+    const ratio = _displayRatio();
+    if (_lastRatio && ratio !== _lastRatio) {
+      _lastRatio = ratio;
+      if (pageViewMode === 'single') renderPage(currentPage);
+      scheduleThumbRerender();
+      if (splitViewOn) renderSplitPane();
+    }
+    _lastRatio = ratio;
+    if (pageViewMode === 'continuous' && _viewDoc === pdfDoc) {
+      const wrapper = document.getElementById('canvas-wrapper');
+      const pages = document.querySelectorAll('#canvas-container .continuous-page');
+      const line = wrapper.scrollTop + wrapper.clientHeight / 3;
+      for (let i = pages.length - 1; i >= 0; i--) {
+        if (pages[i].offsetTop <= line) {
+          if (currentPage !== i && !isDrawing && !polylinePoints.length && !dragAnnotation && !resizeAnnotation) {
+            const was = currentPage;
+            currentPage = i; updatePageIndicator(); updateThumbnailHighlight();
+            _leavePage(was); redrawAnnotations();
+          }
+          break;
+        }
+      }
+    }
+    if (pageViewMode !== 'single') _fillPages();
+    _syncDetail();
+  });
+}
+document.addEventListener('DOMContentLoaded', () => {
+  const wrapper = document.getElementById('canvas-wrapper');
+  if (!wrapper) return;
+  wrapper.addEventListener('scroll', _onViewMoved, { passive: true });
+  window.addEventListener('resize', _onViewMoved);
+  if (typeof ResizeObserver === 'function') new ResizeObserver(_onViewMoved).observe(wrapper);
+});
+
+// Render scale for anything leaving the screen (print, saved overlay,
+// flatten, snips). `want` is the ideal; never below the 2x every one of them
+// used before v3.48, and never past maxPx pixels unless 2x already was.
+function _exportScale(w, h, want, maxPx) {
+  return Math.max(2, Math.min(want, Math.sqrt(maxPx / (w * h))));
+}
+
+// ============================================================
 // PAGE RENDERING
 // ============================================================
+let _pageRenderScale = 0;   // zoom of the single-page render in flight
 async function renderPage(pageNum) {
   if (!pdfDoc || pageNum < 0 || pageNum >= pdfDoc.numPages) return;
+  if (pageViewMode === 'continuous') return _renderPageInContinuous(pageNum);
+  if (pageViewMode === 'sidebyside') {      // a preview view - working on a page means single
+    pageViewMode = 'single';
+    _syncViewButtons();
+  }
 
-  // Cancel any in-flight pdf.js render so it can't write to the canvas after we resize it.
+  // Cancel any in-flight pdf.js render so it can't finish over the top of this one.
   if (currentRenderTask) {
     try { currentRenderTask.cancel(); } catch (_) {}
     currentRenderTask = null;
@@ -4225,54 +4639,70 @@ async function renderPage(pageNum) {
     // Re-attach input events to the new annotation canvas
     attachCanvasInputHandlers(document.getElementById('annotation-canvas'));
   }
+  _viewDoc = null;
 
-  const page = await pdfDoc.getPage(pageNum + 1);
+  const doc = pdfDoc;
+  const page = await doc.getPage(pageNum + 1);
   if (myToken !== renderToken) return; // a newer render started — abandon this one
 
   // Snapshot scale for the duration of this render so a mid-flight zoom change
   // doesn't desync canvas size from the viewport.
   const renderScale = currentScale;
-  const viewport = page.getViewport({ scale: renderScale });
+  const vp = page.getViewport({ scale: renderScale });
+  const ratio = _viewRatio(vp.width, vp.height, VIEW_LIMITS.max, VIEW_LIMITS.over);
+  const annRatio = _viewRatio(vp.width, vp.height, VIEW_LIMITS.max, VIEW_LIMITS.annOver);
 
   const pdfCanvas = document.getElementById('pdf-canvas');
   const annotationCanvas = document.getElementById('annotation-canvas');
-  pdfCanvas.width = viewport.width; pdfCanvas.height = viewport.height;
-  annotationCanvas.width = viewport.width; annotationCanvas.height = viewport.height;
-  // Clear any leftover CSS-preview sizing from the smooth-zoom pass — now the
-  // canvas pixel buffer matches the display scale, so let CSS show it natively.
-  pdfCanvas.style.width = ''; pdfCanvas.style.height = '';
-  annotationCanvas.style.width = ''; annotationCanvas.style.height = '';
-  renderedScale = renderScale;
 
-  const pdfCtx = pdfCanvas.getContext('2d');
-  const task = pdfRender(page, { canvasContext: pdfCtx, viewport });
+  // Same sheet, new zoom: draw off-screen and swap when it's done, so the
+  // (stretched) sheet stays up instead of flashing white. A different sheet
+  // clears straight away - leaving the old one up would show it under the new
+  // sheet's markups.
+  const same = pdfCanvas.__doc === doc && pdfCanvas.__page === pageNum && pdfCanvas.__done;
+  let target = pdfCanvas;
+  if (same) {
+    target = document.createElement('canvas');
+    target.width = Math.max(1, Math.floor(vp.width * ratio));
+    target.height = Math.max(1, Math.floor(vp.height * ratio));
+  } else {
+    // A cancelled pdf.js render can still own this canvas's context, so start clean.
+    _dropDetail(pdfCanvas); _dropDetail(annotationCanvas);
+    _layoutCanvas(pdfCanvas, vp.width, vp.height, renderScale, ratio, renderScale);
+    _layoutCanvas(annotationCanvas, vp.width, vp.height, renderScale, annRatio, renderScale);
+    pdfCanvas.__doc = doc; pdfCanvas.__page = pageNum; pdfCanvas.__done = false;
+  }
+
+  _pageRenderScale = renderScale;
+  const task = pdfRender(page, { canvasContext: target.getContext('2d'), viewport: page.getViewport({ scale: renderScale * ratio }) });
   currentRenderTask = task;
   try {
     await task.promise;
   } catch (err) {
+    if (same) target.width = target.height = 0;
     // Cancellation is expected when the user zooms quickly — swallow it silently
     if (err && err.name === 'RenderingCancelledException') return;
+    renderedScale = renderScale;   // don't let the zoom loop retry a page that can't draw
     throw err;
   } finally {
     if (currentRenderTask === task) currentRenderTask = null;
   }
   if (myToken !== renderToken) return; // a newer render started while we were rendering
 
-  // Draw cut-content (erase) annotations directly on the PDF canvas so they truly cover content.
-  // Use renderScale (snapshotted) so this stays consistent with the canvas we just sized.
-  annotations.forEach(ann => {
-    if (ann.type === 'cutcontent' && ann.page === pageNum && ann.points && ann.points.length === 2) {
-      pdfCtx.save();
-      pdfCtx.fillStyle = 'white';
-      pdfCtx.globalAlpha = 1;
-      const [p1, p2] = ann.points;
-      pdfCtx.fillRect(p1.x * renderScale, p1.y * renderScale, (p2.x - p1.x) * renderScale, (p2.y - p1.y) * renderScale);
-      pdfCtx.restore();
-    }
-  });
+  if (same) {
+    _dropDetail(annotationCanvas);
+    _adoptCanvas(pdfCanvas, target, vp.width, vp.height, renderScale, ratio, renderScale);
+    _layoutCanvas(annotationCanvas, vp.width, vp.height, renderScale, annRatio, renderScale);
+  }
+  pdfCanvas.__done = true;
+  pdfCanvas.__rev = ++_pageRev;
+  renderedScale = renderScale;
+
+  _paintCutContent(pdfCanvas.getContext('2d'), pageNum, pdfCanvas.__px);
 
   redrawAnnotations();
   updateThumbnailHighlight();
+  _syncDetail();
 }
 
 // ============================================================
@@ -4434,21 +4864,8 @@ function attachPageAnnotationListeners(annCanvas, pageIdx) {
       cancelInProgressDrawing();
       currentPage = pageIdx;
       // Clear stale preview on the previous page if there was one.
-      const prevDiv = document.querySelector(
-        `#canvas-container .continuous-page[data-page-idx="${prevPage}"]`
-      );
-      const prevCanvas = prevDiv && prevDiv.querySelector('.page-ann-canvas');
-      if (prevCanvas) {
-        const pctx = prevCanvas.getContext('2d');
-        pctx.clearRect(0, 0, prevCanvas.width, prevCanvas.height);
-        annotations.forEach(ann => {
-          if (ann.page !== prevPage) return;
-          pctx.save();
-          pctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
-          drawAnnotation(pctx, ann, ann.id === selectedAnnotationId);
-          pctx.restore();
-        });
-      }
+      _leavePage(prevPage);
+      _syncDetail();
       updatePageIndicator && updatePageIndicator();
       updateThumbnailHighlight && updateThumbnailHighlight();
     }
@@ -4457,9 +4874,11 @@ function attachPageAnnotationListeners(annCanvas, pageIdx) {
 
 function redrawAnnotations() {
   acroScheduleComments(); // v3.43: keep the Acrobat-style Comments pane current
-  const canvas = getActiveAnnotationCanvas();
-  if (!canvas) return;
+  const base = getActiveAnnotationCanvas();
+  if (!base) return;
+  const canvas = base.__detail || base;   // v3.48: sharp visible-area layer at high zoom
   const ctx = canvas.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   // Viewport regions go underneath the markups
   drawViewportOverlays(ctx);
@@ -4469,12 +4888,12 @@ function redrawAnnotations() {
   annotations.forEach(ann => {
     if (ann.page !== currentPage) return;
     ctx.save();
-    ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+    _toPageSpace(ctx);
     // Takeoff highlight — glow every shape linked to the highlighted item /
     // heading / single shape (v3.19)
     if (typeof annHighlighted === 'function' && annHighlighted(ann, _hiPkgSet)) {
       ctx.shadowColor = ann.color || '#E5432E';
-      ctx.shadowBlur = 12;
+      ctx.shadowBlur = 12 * _ctxScale(ctx) / currentScale;
     }
     drawAnnotation(ctx, ann, ann.id === selectedAnnotationId);
     ctx.restore();
@@ -4488,7 +4907,7 @@ function redrawAnnotations() {
   // with visual feedback (previously the first click snapped invisibly).
   if (lastSnapHit && (isDrawing || twoClickStart || (typeof SNAP_HOVER_TOOLS !== 'undefined' && SNAP_HOVER_TOOLS.includes(currentTool)))) {
     ctx.save();
-    ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+    _toPageSpace(ctx);
     ctx.strokeStyle = '#00E5A0'; ctx.lineWidth = 2 / currentScale;
     const r = 6 / currentScale;
     if (lastSnapHit.type === 'mid') {
@@ -4522,7 +4941,7 @@ function redrawAnnotations() {
   // Draw search highlights
   if (typeof searchHighlights !== 'undefined' && searchHighlights && searchHighlights.length) {
     ctx.save();
-    ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+    _toPageSpace(ctx);
     searchHighlights.filter(h => h.page === currentPage).forEach((h,i) => {
       ctx.fillStyle = (h.idx === searchCurrentIdx) ? 'rgba(255, 200, 0, 0.55)' : 'rgba(255, 255, 0, 0.35)';
       ctx.fillRect(h.x, h.y, h.w, h.h);
@@ -4559,21 +4978,11 @@ function toggleContentSnap() {
 function snapPageToContent(pagePt) {
   if (!snapContentEnabled || !pdfDoc) return null;
   try {
-    let pdfCanvas, annCanvas;
-    if (pageViewMode === 'single') {
-      pdfCanvas = document.getElementById('pdf-canvas');
-      annCanvas = document.getElementById('annotation-canvas');
-    } else {
-      annCanvas = getActiveAnnotationCanvas();
-      const pageDiv = annCanvas && annCanvas.parentElement;
-      pdfCanvas = pageDiv && pageDiv.querySelector('canvas');
-    }
-    if (!pdfCanvas || !annCanvas || !pdfCanvas.width || pdfCanvas === annCanvas) return null;
-    // page units → pdf-canvas pixels (the pdf layer may be rendered at a
-    // higher resolution than the annotation layer)
-    const factor = pdfCanvas.width / (annCanvas.width / currentScale);
-    if (!isFinite(factor) || factor <= 0) return null;
-    const cx = pagePt.x * factor, cy = pagePt.y * factor;
+    // The sharpest rendered copy of the page here: x_canvas = x_page * factor - ox
+    const src = _pagePixelsAt(pagePt);
+    if (!src) return null;
+    const pdfCanvas = src.canvas, factor = src.k;
+    const cx = pagePt.x * factor - src.ox, cy = pagePt.y * factor - src.oy;
     const r = Math.max(3, Math.round((8 / currentScale) * factor)); // ~8 screen px
     const x0 = Math.max(0, Math.round(cx - r));
     const y0 = Math.max(0, Math.round(cy - r));
@@ -4671,14 +5080,14 @@ function snapPageToContent(pagePt) {
     };
     for (const c of cand) {
       if (isCornerLike(c.xx, c.yy)) {
-        return { x: (px0 + c.xx) / factor, y: (py0 + c.yy) / factor, corner: true };
+        return { x: (px0 + c.xx + src.ox) / factor, y: (py0 + c.yy + src.oy) / factor, corner: true };
       }
     }
     // No corner nearby — fall back to the nearest ink pixel (edge snap),
     // within the ORIGINAL snap radius only (the magnet reach is corners-only).
     const n0 = cand[0];
     if (n0.d2 > r * r) return null;
-    return { x: (px0 + n0.xx) / factor, y: (py0 + n0.yy) / factor, corner: false };
+    return { x: (px0 + n0.xx + src.ox) / factor, y: (py0 + n0.yy + src.oy) / factor, corner: false };
   } catch (e) { /* tainted canvas or transient state — skip silently */ }
   return null;
 }
@@ -5278,7 +5687,7 @@ function drawViewportOverlays(ctx) {
   const vps = viewports.filter(v => v.page === currentPage);
   if (!vps.length) return;
   ctx.save();
-  ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+  _toPageSpace(ctx);
   vps.forEach(v => {
     ctx.strokeStyle = '#14b8a6';
     ctx.lineWidth = 1.5 / currentScale;
@@ -5927,7 +6336,7 @@ function drawSignatureAnn(ctx, ann) {
   const x = Math.min(p1.x, p2.x), y = Math.min(p1.y, p2.y);
   const w = Math.abs(p2.x - p1.x), h = Math.abs(p2.y - p1.y);
   const img = getCachedImageElement(ann.src, () => redrawAnnotations());
-  if (img) ctx.drawImage(img, x, y, w, h);
+  if (img) { ctx.imageSmoothingQuality = 'high'; ctx.drawImage(img, x, y, w, h); }
 }
 
 // Image annotation — typically pasted from a screenshot (Win+Shift+S → Ctrl+V).
@@ -5953,6 +6362,8 @@ function drawImageAnn(ctx, ann) {
   const img = getCachedImageElement(ann.src, () => redrawAnnotations());
   ctx.globalAlpha = ann.opacity !== undefined ? ann.opacity / 100 : 1;
   if (img) {
+    // v3.48: a 2400px photo shown at 300px shimmered under the default filter
+    ctx.imageSmoothingQuality = 'high';
     try { ctx.drawImage(img, x, y, w, h); }
     catch (e) { /* image not ready — placeholder below */ }
   } else {
@@ -7259,7 +7670,7 @@ function applyResize(ann, handleIdx, newPagePt) {
 function drawInProgress(ctx) {
   if (!isDrawing && polylinePoints.length === 0 && !calloutMode) return;
   ctx.save();
-  ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+  _toPageSpace(ctx);
   ctx.strokeStyle = toolProperties.color; ctx.lineWidth = toolProperties.thickness;
   ctx.setLineDash([4,4]); ctx.globalAlpha = 0.7;
 
@@ -8167,41 +8578,22 @@ function applyPendingZoom() {
 function applyCssZoomPreview() {
   const container = document.getElementById('canvas-container');
   if (!container) return;
-  // k = how much bigger/smaller we should display vs. what's actually rendered.
-  const k = currentScale / renderedScale;
-
-  if (pageViewMode === 'single') {
-    const pdfCanvas = document.getElementById('pdf-canvas');
-    const annCanvas = document.getElementById('annotation-canvas');
-    if (pdfCanvas) {
-      pdfCanvas.style.width  = (pdfCanvas.width  * k) + 'px';
-      pdfCanvas.style.height = (pdfCanvas.height * k) + 'px';
-    }
-    if (annCanvas) {
-      annCanvas.style.width  = (annCanvas.width  * k) + 'px';
-      annCanvas.style.height = (annCanvas.height * k) + 'px';
-    }
-  } else {
-    // Continuous / side-by-side: scale every page wrapper + its canvases.
-    container.querySelectorAll('.continuous-page').forEach(pageDiv => {
-      const canvases = pageDiv.querySelectorAll('canvas');
-      if (!canvases.length) return;
-      // All canvases inside one pageDiv share the same intrinsic dimensions
-      // (PDF layer + annotation overlay), so we can read from the first.
-      const baseW = canvases[0].width;
-      const baseH = canvases[0].height;
-      const newW = baseW * k;
-      const newH = baseH * k;
-      // Update pageDiv width so flexbox / centering math reflects the new size.
-      // Don't touch pageDiv height — in side-by-side mode the page label sits
-      // INSIDE the pageDiv, and a fixed height would clip it.
-      pageDiv.style.width = newW + 'px';
-      canvases.forEach(c => {
-        c.style.width  = newW + 'px';
-        c.style.height = newH + 'px';
-      });
+  let hadMarkupDetail = false;
+  container.querySelectorAll('canvas').forEach(c => {
+    // The markup detail only covers the old view, so hand markups back to the
+    // full-page canvas until the zoom settles.
+    if (c.__isMarkup && _dropDetail(c)) hadMarkupDetail = true;
+    if (c.isConnected) _stretchCanvas(c);
+  });
+  if (pageViewMode !== 'single') {
+    // Width only: in side-by-side the page label sits INSIDE the pageDiv and a
+    // fixed height would clip it.
+    container.querySelectorAll('.continuous-page').forEach(div => {
+      const c = div.querySelector('canvas');
+      if (c && c.style.width) div.style.width = c.style.width;
     });
   }
+  if (hadMarkupDetail) redrawAnnotations();
 }
 
 // Do the actual sharp re-render at the current scale. Called after the wheel
@@ -8216,6 +8608,11 @@ async function commitZoomRender() {
   zoomDebounceTimer = null;
   if (zoomRendering) {
     // Another render is in flight — reschedule shortly so we don't drop it.
+    // v3.48: if it's for a zoom we've already left, stop it rather than wait.
+    if (pageViewMode === 'single' && currentRenderTask && _pageRenderScale !== currentScale) {
+      try { currentRenderTask.cancel(); } catch (e) {}
+    }
+    if (_fillTask && pageViewMode !== 'single') { try { _fillTask.cancel(); } catch (e) {} }
     zoomDebounceTimer = setTimeout(commitZoomRender, 50);
     return;
   }
@@ -8223,9 +8620,15 @@ async function commitZoomRender() {
 
   zoomRendering = true;
   try {
-    if (pageViewMode === 'continuous')       await rerenderContinuousInPlace();
-    else if (pageViewMode === 'sidebyside')  await rerenderSideBySideInPlace();
-    else                                     await renderPage(currentPage);
+    if (pageViewMode === 'single') {
+      await renderPage(currentPage);
+    } else {
+      // Pages keep their stretched pixels until each new one is ready.
+      if (_fillTask) { try { _fillTask.cancel(); } catch (e) {} }
+      applyCssZoomPreview();
+      renderedScale = currentScale;
+      await _fillPages();
+    }
     // (renderedScale gets set inside each render function.)
     // The crisp re-render replaces the annotation canvases, which wipes any
     // in-progress preview line (measure first-click, polyline draft, callout
@@ -8241,153 +8644,6 @@ async function commitZoomRender() {
       zoomDebounceTimer = setTimeout(commitZoomRender, ZOOM_DEBOUNCE_MS);
     }
   }
-}
-
-// In-place crisp re-render for continuous view. Builds every replacement
-// canvas off-screen, then swaps them in only after the entire batch is ready.
-// While this is running the user keeps seeing the existing (CSS-stretched)
-// canvases — no blank period.
-async function rerenderContinuousInPlace() {
-  const container = document.getElementById('canvas-container');
-  if (!container || !pdfDoc) return;
-  const renderScale = currentScale;
-  const pageDivs = Array.from(container.querySelectorAll('.continuous-page'));
-  // No existing pages? Fall back to the full builder (only happens on first
-  // entry into continuous view).
-  if (pageDivs.length === 0) { await renderContinuousView(); return; }
-
-  // Render visible pages first so the user's actual view sharpens fastest.
-  // We sort the remaining pages by distance from the viewport centre.
-  const wrapper = document.getElementById('canvas-wrapper');
-  const viewMid = wrapper.scrollTop + wrapper.clientHeight / 2;
-  pageDivs.sort((a, b) =>
-    Math.abs((a.offsetTop + a.offsetHeight/2) - viewMid) -
-    Math.abs((b.offsetTop + b.offsetHeight/2) - viewMid)
-  );
-
-  // Build all replacement canvases off-screen.
-  const ready = [];
-  for (const pageDiv of pageDivs) {
-    // If the user kept wheel-zooming during the render, abort and let the
-    // next commit pick up the newer scale.
-    if (currentScale !== renderScale) return;
-
-    const pageIdx = parseInt(pageDiv.dataset.pageIdx, 10);
-    if (isNaN(pageIdx)) continue;
-
-    const page = await pdfDoc.getPage(pageIdx + 1);
-    if (currentScale !== renderScale) return;
-    const viewport = page.getViewport({ scale: renderScale });
-
-    const pdfCanvas = document.createElement('canvas');
-    pdfCanvas.width = viewport.width;
-    pdfCanvas.height = viewport.height;
-    pdfCanvas.style.cssText = 'display:block;background:white;';
-    const pdfCtx = pdfCanvas.getContext('2d');
-    await pdfRender(page, { canvasContext: pdfCtx, viewport }).promise;
-    if (currentScale !== renderScale) return;
-
-    // Cut-content (erase) annotations get burned into the PDF canvas so they
-    // properly cover the underlying content — same treatment as the original
-    // single-page renderPage.
-    annotations.forEach(ann => {
-      if (ann.type === 'cutcontent' && ann.page === pageIdx && ann.points && ann.points.length === 2) {
-        pdfCtx.save();
-        pdfCtx.fillStyle = 'white';
-        pdfCtx.globalAlpha = 1;
-        const [p1, p2] = ann.points;
-        pdfCtx.fillRect(p1.x * renderScale, p1.y * renderScale, (p2.x - p1.x) * renderScale, (p2.y - p1.y) * renderScale);
-        pdfCtx.restore();
-      }
-    });
-
-    const annCanvas = document.createElement('canvas');
-    annCanvas.width = viewport.width;
-    annCanvas.height = viewport.height;
-    annCanvas.style.cssText = 'position:absolute;top:0;left:0;';
-    const annCtx = annCanvas.getContext('2d');
-    annotations.filter(a => a.page === pageIdx).forEach(ann => {
-      annCtx.save();
-      annCtx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
-      drawAnnotation(annCtx, ann, false);
-      annCtx.restore();
-    });
-    // Re-attach drawing listeners on the freshly-built annotation canvas —
-    // the old one (with its listeners) gets removed by the swap below.
-    attachPageAnnotationListeners(annCanvas, pageIdx);
-
-    ready.push({ pageDiv, pdfCanvas, annCanvas, viewport });
-  }
-
-  if (currentScale !== renderScale) return;
-
-  // Atomic swap: replace every page's canvases in a single DOM op via
-  // replaceChildren, so the pageDiv never has zero children (and therefore
-  // never collapses, even for a single frame). Since the new canvases'
-  // native CSS size matches what the CSS-preview was already showing, there's
-  // NO layout shift and NO scroll jump.
-  ready.forEach(({ pageDiv, pdfCanvas, annCanvas, viewport }) => {
-    pageDiv.style.width = viewport.width + 'px';
-    pageDiv.replaceChildren(pdfCanvas, annCanvas);
-  });
-  renderedScale = renderScale;
-}
-
-// In-place crisp re-render for side-by-side view. Same off-screen-first
-// pattern as the continuous one above.
-async function rerenderSideBySideInPlace() {
-  const container = document.getElementById('canvas-container');
-  if (!container || !pdfDoc) return;
-  const renderScale = currentScale;
-  const pageDivs = Array.from(container.querySelectorAll('.continuous-page'));
-  if (pageDivs.length === 0) { await renderSideBySideView(); return; }
-
-  // Visible-first priority (same idea as continuous).
-  const wrapper = document.getElementById('canvas-wrapper');
-  const viewMid = wrapper.scrollTop + wrapper.clientHeight / 2;
-  pageDivs.sort((a, b) =>
-    Math.abs((a.offsetTop + a.offsetHeight/2) - viewMid) -
-    Math.abs((b.offsetTop + b.offsetHeight/2) - viewMid)
-  );
-
-  const ready = [];
-  for (const pageDiv of pageDivs) {
-    if (currentScale !== renderScale) return;
-
-    const pageIdx = parseInt(pageDiv.dataset.pageIdx, 10);
-    if (isNaN(pageIdx)) continue;
-
-    const page = await pdfDoc.getPage(pageIdx + 1);
-    if (currentScale !== renderScale) return;
-    // Side-by-side renders pages at half-size so two fit per row.
-    const viewport = page.getViewport({ scale: renderScale * 0.5 });
-
-    const pdfCanvas = document.createElement('canvas');
-    pdfCanvas.width = viewport.width;
-    pdfCanvas.height = viewport.height;
-    pdfCanvas.style.cssText = 'display:block;background:white;';
-    await pdfRender(page, { canvasContext: pdfCanvas.getContext('2d'), viewport }).promise;
-    if (currentScale !== renderScale) return;
-
-    ready.push({ pageDiv, pdfCanvas, viewport });
-  }
-
-  if (currentScale !== renderScale) return;
-
-  // Atomic swap. In side-by-side the page label sits INSIDE the pageDiv
-  // (next to the canvas), so we have to leave that alone — only replace the
-  // canvas itself.
-  ready.forEach(({ pageDiv, pdfCanvas, viewport }) => {
-    const oldCanvas = pageDiv.querySelector('canvas');
-    if (oldCanvas) {
-      oldCanvas.replaceWith(pdfCanvas);
-    } else {
-      // Pathological case (no canvas at all) — just put one in.
-      pageDiv.insertBefore(pdfCanvas, pageDiv.firstChild);
-    }
-    pageDiv.style.width = viewport.width + 'px';
-  });
-  renderedScale = renderScale;
 }
 
 function onKeyDown(e) {
@@ -11177,7 +11433,10 @@ async function datumMaybeDecrypt(u8) {
 // decrypted by datumMaybeDecrypt, so onPassword never fires; this is a safety
 // net for any exotic encryption the decryptor cannot rewrite.
 function datumGetDocument(params) {
-  const task = pdfjsLib.getDocument(params);
+  // v3.48: character maps for PDFs whose fonts name one instead of carrying it
+  // (common in Asian-language product data). Without these that text is simply
+  // missing. Fetched only when a file needs one.
+  const task = pdfjsLib.getDocument({ cMapUrl: 'https://unpkg.com/pdfjs-dist@3.11.174/cmaps/', cMapPacked: true, ...params });
   task.onPassword = (updatePassword, reason) => {
     // reason: 1 = NEED_PASSWORD, 2 = INCORRECT_PASSWORD
     datumPasswordPrompt(reason === 2 ? 'wrong' : 'need').then((pw) => {
@@ -14238,7 +14497,8 @@ function _eyeHex(r, g, b) {
   return '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('');
 }
 function _eyeSampleCanvases(x, y) {
-  const els = document.elementsFromPoint(x, y);
+  // Detail layers ignore the pointer, so look for them behind their page canvas.
+  const els = document.elementsFromPoint(x, y).flatMap(el => el.__detail ? [el.__detail, el] : [el]);
   for (const el of els) {
     if (el.tagName !== 'CANVAS' || !el.width || !el.height) continue;
     const r = el.getBoundingClientRect();
@@ -15091,6 +15351,7 @@ function _applyHistorySnapshot(snap) {
   // Cut Content paints onto the PDF canvas at render time — re-render when
   // a snapshot adds/removes one so hidden content appears/restores correctly.
   if (hadCut || annotations.some(a => a.type === 'cutcontent')) renderPage(currentPage);
+  else _repaintOtherPages();
 }
 function undo() {
   if (historyIndex > 0) { historyIndex--; _applyHistorySnapshot(history[historyIndex]); }
@@ -15102,8 +15363,8 @@ function redo() {
 // ============================================================
 // PAGINATION & ZOOM
 // ============================================================
-function previousPage() { if (currentPage > 0) { cancelInProgressDrawing(); currentPage--; selectedAnnotationId=null; renderPage(currentPage); updatePageIndicator(); checkCalibrationBanner(); updateCalibrationIndicator(); openPropertiesPanel(); }}
-function nextPage() { if (pdfDoc && currentPage < pdfDoc.numPages-1) { cancelInProgressDrawing(); currentPage++; selectedAnnotationId=null; renderPage(currentPage); updatePageIndicator(); checkCalibrationBanner(); updateCalibrationIndicator(); openPropertiesPanel(); }}
+function previousPage() { if (pageViewMode === 'continuous') { if (currentPage > 0) goToPage(currentPage - 1); return; } if (currentPage > 0) { cancelInProgressDrawing(); currentPage--; selectedAnnotationId=null; renderPage(currentPage); updatePageIndicator(); checkCalibrationBanner(); updateCalibrationIndicator(); openPropertiesPanel(); }}
+function nextPage() { if (pageViewMode === 'continuous') { if (pdfDoc && currentPage < pdfDoc.numPages-1) goToPage(currentPage + 1); return; } if (pdfDoc && currentPage < pdfDoc.numPages-1) { cancelInProgressDrawing(); currentPage++; selectedAnnotationId=null; renderPage(currentPage); updatePageIndicator(); checkCalibrationBanner(); updateCalibrationIndicator(); openPropertiesPanel(); }}
 function updatePageIndicator() {
   const total = pdfDoc ? pdfDoc.numPages : 0;
   // v3.1: physical page size readout + markups list follow the page
@@ -15132,11 +15393,13 @@ function jumpToPage(val) {
 }
 
 let pageViewMode = 'single';
+function _syncViewButtons() {
+  ['single', 'continuous', 'sidebyside'].forEach(m =>
+    document.getElementById('sb-view-' + m).classList.toggle('active', pageViewMode === m));
+}
 function setPageView(mode) {
   pageViewMode = mode;
-  document.getElementById('sb-view-single').classList.toggle('active', mode === 'single');
-  document.getElementById('sb-view-continuous').classList.toggle('active', mode === 'continuous');
-  document.getElementById('sb-view-sidebyside').classList.toggle('active', mode === 'sidebyside');
+  _syncViewButtons();
   if (mode === 'single') {
     renderPage(currentPage);
   } else if (mode === 'continuous') {
@@ -15146,126 +15409,77 @@ function setPageView(mode) {
   }
 }
 
-async function renderContinuousView() {
+// Both multi-page views lay out every page at once (so the scroll bar is
+// right from the start) and leave the drawing to _fillPages().
+async function _buildMultiView(mode) {
   if (!pdfDoc) return;
-  // Lock the render scale at the moment we begin — if currentScale shifts
-  // mid-loop (because the user keeps wheel-zooming) we still produce a
-  // self-consistent batch of pages. renderedScale picks up this value at the
-  // end so future CSS-preview maths stay correct.
-  const renderScale = currentScale;
+  if (currentRenderTask) { try { currentRenderTask.cancel(); } catch (e) {} currentRenderTask = null; }
+  const token = ++renderToken, doc = pdfDoc;
+  const pages = await Promise.all(Array.from({ length: doc.numPages }, (_, i) => doc.getPage(i + 1)));
+  if (token !== renderToken || doc !== pdfDoc || pageViewMode !== mode) return;
+
+  const half = mode === 'sidebyside', cssScale = half ? currentScale * 0.5 : currentScale;
   const container = document.getElementById('canvas-container');
-  // Clear existing canvases
+  const wrapper = document.getElementById('canvas-wrapper');
   container.innerHTML = '';
-  // In continuous/sidebyside views, let the container span the full wrapper
-  // width so each page can be centered independently. Single-page view restores
-  // inline-block sizing in renderPage.
+  // Span the full wrapper width so each page can be centred independently.
+  // Single-page view restores inline-block sizing in renderPage.
   container.style.display = 'block';
   container.style.width = '100%';
-  const wrapper = document.getElementById('canvas-wrapper');
   wrapper.style.display = 'block';
   document.getElementById('drop-zone').style.display = 'none';
 
-  for (let i = 0; i < pdfDoc.numPages; i++) {
-    const page = await pdfDoc.getPage(i + 1);
-    const viewport = page.getViewport({ scale: renderScale });
-
+  let row = null;
+  pages.forEach((page, i) => {
+    const vp = page.getViewport({ scale: cssScale });
     const pageDiv = document.createElement('div');
     pageDiv.className = 'continuous-page';
     pageDiv.dataset.pageIdx = i;
-    // Center each page horizontally within the wrapper using block + auto margins
-    pageDiv.style.cssText = 'position:relative;display:block;width:' + viewport.width + 'px;margin:0 auto 8px;';
-
     const pdfCanvas = document.createElement('canvas');
-    pdfCanvas.width = viewport.width; pdfCanvas.height = viewport.height;
     pdfCanvas.style.cssText = 'display:block;background:white;';
-    const pdfCtx = pdfCanvas.getContext('2d');
-    await pdfRender(page, { canvasContext: pdfCtx, viewport }).promise;
-
-    // Draw annotations for this page
-    const annCanvas = document.createElement('canvas');
-    annCanvas.width = viewport.width; annCanvas.height = viewport.height;
-    annCanvas.style.cssText = 'position:absolute;top:0;left:0;';
-    const annCtx = annCanvas.getContext('2d');
-    annotations.filter(a => a.page === i).forEach(ann => {
-      annCtx.save();
-      annCtx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
-      drawAnnotation(annCtx, ann, false);
-      annCtx.restore();
-    });
-    // Wire up drawing mouse handlers so tools (measure, line, rectangle…)
-    // work in continuous view too — without this the page receives clicks but
-    // nothing happens because the global handlers only know about the single-
-    // page annotation canvas.
-    attachPageAnnotationListeners(annCanvas, i);
-
-    // Page label
-    const label = document.createElement('div');
-    label.style.cssText = 'text-align:center;font-size:10px;color:var(--text-muted);padding:2px 0;';
-    label.textContent = `Page ${i + 1}`;
-
+    _layoutCanvas(pdfCanvas, vp.width, vp.height, cssScale, 1, currentScale, false);
     pageDiv.appendChild(pdfCanvas);
-    pageDiv.appendChild(annCanvas);
-    container.appendChild(pageDiv);
-    container.appendChild(label);
-  }
+    const label = document.createElement('div');
 
-  // Set up scroll-based page tracking
-  wrapper.onscroll = () => {
-    if (pageViewMode !== 'continuous') { wrapper.onscroll = null; return; }
-    const pages = container.querySelectorAll('.continuous-page');
-    const wrapperTop = wrapper.scrollTop + wrapper.clientHeight / 3;
-    for (let i = pages.length - 1; i >= 0; i--) {
-      if (pages[i].offsetTop <= wrapperTop) {
-        if (currentPage !== i) { currentPage = i; updatePageIndicator(); updateThumbnailHighlight(); }
-        break;
+    if (half) {
+      if (i % 2 === 0) {
+        row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:8px;margin-bottom:8px;justify-content:center;';
+        container.appendChild(row);
       }
-    }
-  };
-  renderedScale = renderScale;
-}
-
-async function renderSideBySideView() {
-  if (!pdfDoc) return;
-  const renderScale = currentScale;
-  const container = document.getElementById('canvas-container');
-  container.innerHTML = '';
-  // Span the full wrapper width so the flex rows inside can centre themselves.
-  container.style.display = 'block';
-  container.style.width = '100%';
-  const wrapper = document.getElementById('canvas-wrapper');
-  wrapper.style.display = 'block';
-  document.getElementById('drop-zone').style.display = 'none';
-
-  for (let i = 0; i < pdfDoc.numPages; i += 2) {
-    const row = document.createElement('div');
-    row.style.cssText = 'display:flex;gap:8px;margin-bottom:8px;justify-content:center;';
-
-    for (let j = i; j < Math.min(i + 2, pdfDoc.numPages); j++) {
-      const page = await pdfDoc.getPage(j + 1);
-      const viewport = page.getViewport({ scale: renderScale * 0.5 });
-      const pageDiv = document.createElement('div');
-      pageDiv.className = 'continuous-page';
-      pageDiv.dataset.pageIdx = j;
-      pageDiv.style.cssText = 'position:relative;display:inline-block;cursor:pointer;';
-      pageDiv.onclick = () => { setPageView('single'); goToPage(j); };
-
-      const pdfCanvas = document.createElement('canvas');
-      pdfCanvas.width = viewport.width; pdfCanvas.height = viewport.height;
-      pdfCanvas.style.cssText = 'display:block;background:white;';
-      await pdfRender(page, { canvasContext: pdfCanvas.getContext('2d'), viewport }).promise;
-
-      const label = document.createElement('div');
+      pageDiv.style.cssText = 'position:relative;display:inline-block;cursor:pointer;width:' + pdfCanvas.style.width;
+      pageDiv.onclick = () => { setPageView('single'); goToPage(i); };
       label.style.cssText = 'text-align:center;font-size:9px;color:var(--text-muted);padding:2px 0;';
-      label.textContent = `${j + 1}`;
-
-      pageDiv.appendChild(pdfCanvas);
+      label.textContent = `${i + 1}`;
       pageDiv.appendChild(label);
       row.appendChild(pageDiv);
+      return;
     }
-    container.appendChild(row);
-  }
-  renderedScale = renderScale;
+
+    pageDiv.style.cssText = 'position:relative;display:block;margin:0 auto 8px;width:' + pdfCanvas.style.width;
+    const annCanvas = document.createElement('canvas');
+    annCanvas.style.cssText = 'position:absolute;top:0;left:0;';
+    _layoutCanvas(annCanvas, vp.width, vp.height, cssScale, 1, currentScale, false);
+    pageDiv.appendChild(annCanvas);
+    // Wire up drawing handlers so tools (measure, line, rectangle…) work on
+    // whichever page is clicked, not just the single-page canvas.
+    attachPageAnnotationListeners(annCanvas, i);
+    label.style.cssText = 'text-align:center;font-size:10px;color:var(--text-muted);padding:2px 0;';
+    label.textContent = `Page ${i + 1}`;
+    container.appendChild(pageDiv);
+    container.appendChild(label);
+  });
+
+  _viewDoc = doc;
+  renderedScale = currentScale;
+  // Open where the user already was, not back at page 1.
+  const here = container.querySelector('.continuous-page[data-page-idx="' + currentPage + '"]');
+  wrapper.scrollTop = here && currentPage > 0 ? here.offsetTop : 0;
+  await _fillPages();
 }
+function renderContinuousView() { return _buildMultiView('continuous'); }
+function renderSideBySideView() { return _buildMultiView('sidebyside'); }
+
 function updateZoomIndicator() {
   document.getElementById('zoom-indicator').textContent = `${Math.round(currentScale*100)}%`;
   acroSyncState();
@@ -15321,17 +15535,9 @@ function setMagicGap(mode) {
 function magicAreaAt(screenPt) {
   try {
     // Locate the rendered PDF canvas + page→canvas-pixel factor (same as line snap)
-    let pdfCanvas, annCanvas;
-    if (pageViewMode === 'single') {
-      pdfCanvas = document.getElementById('pdf-canvas');
-      annCanvas = document.getElementById('annotation-canvas');
-    } else {
-      annCanvas = getActiveAnnotationCanvas();
-      const pageDiv = annCanvas && annCanvas.parentElement;
-      pdfCanvas = pageDiv && pageDiv.querySelector('canvas');
-    }
-    if (!pdfCanvas || !annCanvas || !pdfCanvas.width || pdfCanvas === annCanvas) { showToast('Page not ready — try again'); return; }
-    const factor = pdfCanvas.width / (annCanvas.width / currentScale);
+    const act = _activePageCanvases();
+    if (!act || act.pdf.width < 2) { showToast('Page not ready — try again'); return; }
+    const pdfCanvas = act.pdf, factor = pdfCanvas.__px;
     if (!isFinite(factor) || factor <= 0) return;
     const pagePt = toPage(screenPt);
     const W = pdfCanvas.width, H = pdfCanvas.height;
@@ -16195,11 +16401,15 @@ function goToPage(i) {
   if (!pdfDoc) return;
   i = Math.max(0, Math.min(pdfDoc.numPages - 1, i));
   if (i !== currentPage) cancelInProgressDrawing();
+  const from = currentPage;
   currentPage = i; selectedAnnotationId = null;
   if (pageViewMode === 'continuous') {
     // Scroll to the page in continuous view
     const pages = document.querySelectorAll('.continuous-page');
-    if (pages[i]) pages[i].scrollIntoView({ behavior: 'smooth', block: 'start' });
+    // A long jump goes straight there; gliding past 40 sheets would draw them all.
+    if (from !== i) _leavePage(from);
+    if (pages[i]) pages[i].scrollIntoView({ behavior: Math.abs(i - from) > 2 ? 'auto' : 'smooth', block: 'start' });
+    redrawAnnotations();
   } else {
     if (pageViewMode !== 'single') setPageView('single');
     renderPage(currentPage);
@@ -16597,7 +16807,7 @@ async function addImageFromBlob(blob) {
 
     // Centre it within the current visible portion of the page
     const wrapper = document.getElementById('canvas-wrapper');
-    const acanv = document.getElementById('annotation-canvas');
+    const acanv = getActiveAnnotationCanvas();
     let cx = vp.width / 2, cy = vp.height / 2;
     if (wrapper && acanv) {
       const r = acanv.getBoundingClientRect();
@@ -16637,16 +16847,44 @@ async function addImageFromBlob(blob) {
 // page canvas and turn it into an image annotation positioned at the same
 // spot, slightly offset so the user can see both the original and the new
 // copy. startScreen / endScreen are in annotation-canvas screen pixels.
+//
+// v3.48 — both snips redraw that part of the sheet from the PDF at print
+// quality (300 dpi, up to IMAGE_MAX_EDGE) rather than photographing the
+// screen, so a snip taken zoomed out is still readable when it's enlarged.
+// It also means they work in continuous view.
+async function _captureSheetRegion(pageIdx, rect, clipPts) {
+  const page = await pdfDoc.getPage(pageIdx + 1);
+  const k = Math.min(Math.max(300 / 72, currentScale * _displayRatio()), IMAGE_MAX_EDGE / Math.max(rect.w, rect.h));
+  const ox = Math.floor(rect.x * k), oy = Math.floor(rect.y * k);
+  const c = document.createElement('canvas');
+  c.width = Math.max(2, Math.round(rect.w * k)); c.height = Math.max(2, Math.round(rect.h * k));
+  const ctx = c.getContext('2d');
+  await pdfRender(page, { canvasContext: ctx, viewport: page.getViewport({ scale: k, offsetX: -ox, offsetY: -oy }) }).promise;
+  _paintCutContent(ctx, pageIdx, k, ox, oy);
+  isBakingAnnotations = true;
+  try {
+    annotations.filter(a => a.page === pageIdx).forEach(ann => {
+      ctx.save();
+      ctx.setTransform(k, 0, 0, k, -ox, -oy);
+      drawAnnotation(ctx, ann, false);
+      ctx.restore();
+    });
+  } finally { isBakingAnnotations = false; }
+  if (!clipPts) return c;
+  // Everything outside the traced outline stays transparent.
+  const out = document.createElement('canvas');
+  out.width = c.width; out.height = c.height;
+  const octx = out.getContext('2d');
+  octx.beginPath();
+  clipPts.forEach((p, i) => octx[i ? 'lineTo' : 'moveTo'](p.x * k - ox, p.y * k - oy));
+  octx.closePath();
+  octx.clip();
+  octx.drawImage(c, 0, 0);
+  c.width = c.height = 0;
+  return out;
+}
 async function captureSnipRegion(startScreen, endScreen) {
   try {
-    const pdfCanvas = document.getElementById('pdf-canvas');
-    const annCanvas = document.getElementById('annotation-canvas');
-    if (!pdfCanvas || !annCanvas) {
-      alert('Snip is only available in single-page view.');
-      returnToNavTool();
-      return;
-    }
-
     // Rectangle in screen-canvas pixels
     const x1 = Math.min(startScreen.x, endScreen.x);
     const y1 = Math.min(startScreen.y, endScreen.y);
@@ -16655,33 +16893,16 @@ async function captureSnipRegion(startScreen, endScreen) {
     const w = Math.max(2, x2 - x1);
     const h = Math.max(2, y2 - y1);
 
-    // The on-screen annotation canvas dimensions may differ from the PDF canvas's
-    // backing-store dimensions (high-DPI rendering). Use each canvas's own scale.
-    const pdfScaleX = pdfCanvas.width / annCanvas.width;
-    const pdfScaleY = pdfCanvas.height / annCanvas.height;
-
-    // Composite source rectangle from PDF + annotation layers onto a temp canvas
-    const tmp = document.createElement('canvas');
-    tmp.width = Math.round(w);
-    tmp.height = Math.round(h);
-    const tctx = tmp.getContext('2d');
-    tctx.fillStyle = 'white';
-    tctx.fillRect(0, 0, tmp.width, tmp.height);
-    tctx.drawImage(pdfCanvas,
-                   x1 * pdfScaleX, y1 * pdfScaleY,
-                   w * pdfScaleX, h * pdfScaleY,
-                   0, 0, tmp.width, tmp.height);
-    tctx.drawImage(annCanvas, x1, y1, w, h, 0, 0, tmp.width, tmp.height);
-
-    const dataUrl = tmp.toDataURL('image/png');
-
     // Convert the screen rectangle to PAGE space, then offset slightly so the
     // new annotation sits down-and-right of the source region.
     const p1 = toPage({ x: x1, y: y1 });
     const p2 = toPage({ x: x2, y: y2 });
+    const snipPage = currentPage;
+    const tmp = await _captureSheetRegion(snipPage, { x: p1.x, y: p1.y, w: p2.x - p1.x, h: p2.y - p1.y });
+    const dataUrl = await _compactImageDataUrl(tmp.toDataURL('image/png'));
     const offset = 16 / currentScale;
     const ann = {
-      id: generateId(), type: 'image', page: currentPage,
+      id: generateId(), type: 'image', page: snipPage,
       points: [
         { x: p1.x + offset, y: p1.y + offset },
         { x: p2.x + offset, y: p2.y + offset }
@@ -16724,15 +16945,6 @@ async function captureSnipLasso(screenPts) {
 
   try {
     if (pts.length < 3) { returnToNavTool(); return; }
-    const pdfCanvas = document.getElementById('pdf-canvas');
-    const annCanvas = document.getElementById('annotation-canvas');
-    if (!pdfCanvas || !annCanvas) {
-      alert('Snip is only available in single-page view.');
-      selectedAnnotationId = prevSelection;
-      returnToNavTool();
-      return;
-    }
-
     // Bounding box of the traced outline, in screen-canvas pixels
     let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
     pts.forEach(pt => {
@@ -16747,40 +16959,15 @@ async function captureSnipLasso(screenPts) {
       return;
     }
 
-    // The on-screen annotation canvas dimensions may differ from the PDF
-    // canvas's backing store (high-DPI rendering) — same fix as captureSnipRegion.
-    const pdfScaleX = pdfCanvas.width / annCanvas.width;
-    const pdfScaleY = pdfCanvas.height / annCanvas.height;
-
-    const tmp = document.createElement('canvas');
-    tmp.width = Math.max(2, Math.round(w));
-    tmp.height = Math.max(2, Math.round(h));
-    const tctx = tmp.getContext('2d');
-
-    // Clip to the traced outline first — no white fill, so the pixels outside
-    // the shape stay fully transparent in the PNG.
-    tctx.beginPath();
-    tctx.moveTo(pts[0].x - x1, pts[0].y - y1);
-    for (let i = 1; i < pts.length; i++) tctx.lineTo(pts[i].x - x1, pts[i].y - y1);
-    tctx.closePath();
-    tctx.clip();
-
-    // Composite the two visible layers — the sheet itself, then the markups
-    // sitting on top of it — exactly as they appear on screen.
-    tctx.drawImage(pdfCanvas,
-                   x1 * pdfScaleX, y1 * pdfScaleY,
-                   w * pdfScaleX, h * pdfScaleY,
-                   0, 0, tmp.width, tmp.height);
-    tctx.drawImage(annCanvas, x1, y1, w, h, 0, 0, tmp.width, tmp.height);
-
-    const dataUrl = tmp.toDataURL('image/png');
-
     // Drop the copy down-and-right of the source so both are visible at once.
     const p1 = toPage({ x: x1, y: y1 });
     const p2 = toPage({ x: x2, y: y2 });
+    const snipPage = currentPage;
+    const tmp = await _captureSheetRegion(snipPage, { x: p1.x, y: p1.y, w: p2.x - p1.x, h: p2.y - p1.y }, pts.map(toPage));
+    const dataUrl = await _compactImageDataUrl(tmp.toDataURL('image/png'));
     const offset = 16 / currentScale;
     const ann = {
-      id: generateId(), type: 'image', page: currentPage,
+      id: generateId(), type: 'image', page: snipPage,
       points: [
         { x: p1.x + offset, y: p1.y + offset },
         { x: p2.x + offset, y: p2.y + offset }
@@ -17252,7 +17439,9 @@ async function flattenAndDownload() {
 
     for (let i = 0; i < totalPages; i++) {
       const page = await pdfDoc.getPage(i + 1);
-      const vp = page.getViewport({ scale: 2 }); // High-res render
+      const vp1 = page.getViewport({ scale: 1 });
+      const k = _exportScale(vp1.width, vp1.height, 3, 16e6);   // v3.48: 216 dpi up to A3
+      const vp = page.getViewport({ scale: k });
 
       // Render PDF page
       const tempCanvas = document.createElement('canvas');
@@ -17266,7 +17455,7 @@ async function flattenAndDownload() {
       try {
         pageAnns.forEach(ann => {
           tempCtx.save();
-          tempCtx.setTransform(2, 0, 0, 2, 0, 0);
+          tempCtx.setTransform(k, 0, 0, k, 0, 0);
           drawAnnotation(tempCtx, ann, false);
           tempCtx.restore();
         });
@@ -17906,7 +18095,10 @@ async function _buildSavedPdf(cleanBytes, embedClean) {
       }
 
       const pdfJsPage = await pdfDoc.getPage(i + 1);
-      const vp = pdfJsPage.getViewport({ scale: 2 });
+      const vp1 = pdfJsPage.getViewport({ scale: 1 });
+      // v3.48: markup text was 144 dpi in Adobe / Chrome; 216 up to A3 size
+      const k = _exportScale(vp1.width, vp1.height, 3, 16e6);
+      const vp = pdfJsPage.getViewport({ scale: k });
 
       const tempCanvas = document.createElement('canvas');
       tempCanvas.width = vp.width;
@@ -17916,7 +18108,7 @@ async function _buildSavedPdf(cleanBytes, embedClean) {
       isBakingAnnotations = true;
       try {
         tempCtx.save();
-        tempCtx.setTransform(2, 0, 0, 2, 0, 0);
+        tempCtx.setTransform(k, 0, 0, k, 0, 0);
         pageAnns.forEach(ann => drawAnnotation(tempCtx, ann, false));
         tempCtx.restore();
       } finally { isBakingAnnotations = false; }
@@ -18357,6 +18549,15 @@ async function updatePrintPreview() {
   }
 }
 
+// How big a page comes out on paper relative to its own size (1 = true size).
+function _printedRatio(vp1, s, paperMm) {
+  if (s.scaleMode === 'custom' || s.scaleMode === 'tile') return (s.customPct || 100) / 100;
+  if (s.scaleMode !== 'fit' || !paperMm) return 1;
+  let w = vp1.width / 72 * 25.4, h = vp1.height / 72 * 25.4;
+  if (s.autoRotate && (w > h) !== (paperMm[0] > paperMm[1])) [w, h] = [h, w];
+  return Math.min(paperMm[0] / w, paperMm[1] / h);
+}
+
 async function executePrint() {
   const s = collectPrintSettings();
   if (s.pages === 'custom' && !s.pageList) {
@@ -18427,8 +18628,12 @@ async function executePrint() {
 
   for (const pi of pageList) {
     const page = await pdfDoc.getPage(pi + 1);
-    // High-quality render scale (2x for crisp print)
-    const renderScale = 2;
+    // v3.48: 300 dpi at the size it will actually print (was a flat 144 dpi of
+    // the sheet). A long job shares one pixel budget so the print window
+    // doesn't run out of memory; no page ever drops below the old 2x.
+    const pv = page.getViewport({ scale: 1 });
+    const renderScale = _exportScale(pv.width, pv.height, 300 / 72 * _printedRatio(pv, s, paperMm),
+      Math.min(30e6, Math.max(8e6, 500e6 / pageList.length)));
     const vp = page.getViewport({ scale: renderScale });
     const canvas = document.createElement('canvas');
     canvas.width = vp.width;
@@ -18514,9 +18719,11 @@ async function executePrint() {
     // Large canvases (A1 / A0 at 2x) blow past the 25 MB threshold some browsers
     // accept for inline PNG data URLs in a printed window — silently producing
     // a blank/boxed page. Fall back to high-quality JPEG above ~6 megapixels.
+    // v3.48: an A4 page at 300 dpi is ~9 megapixels, so keep it PNG (no JPEG
+    // fuzz round the text) unless the encoded page really is large.
     const px = outCanvas.width * outCanvas.height;
-    const useJpeg = px > 6000000;
-    const dataUrl = useJpeg ? outCanvas.toDataURL('image/jpeg', 0.92) : outCanvas.toDataURL('image/png');
+    let dataUrl = px <= 12e6 ? outCanvas.toDataURL('image/png') : null;
+    if (!dataUrl || dataUrl.length > 12e6) dataUrl = outCanvas.toDataURL('image/jpeg', 0.92);
 
     if (s.scaleMode === 'fit') {
       // Edge-to-edge: image fills the whole printable area, aspect ratio preserved
@@ -18532,7 +18739,14 @@ async function executePrint() {
 
   printWin.document.write('</body></html>');
   printWin.document.close();
-  setTimeout(() => { printWin.print(); }, 800);
+  // Print once every page image has decoded. A fixed 0.8s wait could send a
+  // long job to the printer with pages still blank.
+  const imgs = Array.from(printWin.document.images);
+  await Promise.race([
+    Promise.all(imgs.map(im => im.decode ? im.decode().catch(() => {}) : null)),
+    new Promise(r => setTimeout(r, 30000))
+  ]);
+  setTimeout(() => { printWin.print(); }, 300);
 }
 
 // ============================================================
@@ -20083,7 +20297,12 @@ async function executeCompare() {
 
     // Render current page
     const page1 = await pdfDoc.getPage(currentPage + 1);
-    const vp1 = page1.getViewport({ scale: 1 });
+    // The colour overlay is a sheet people read, so it's made at up to 216 dpi;
+    // it used to be 72. Cloud detection keeps working in page units at 1x.
+    const mode = document.getElementById('compare-mode')?.value || 'clouds';
+    const size1 = page1.getViewport({ scale: 1 });
+    const vp1 = mode === 'overlay'
+      ? page1.getViewport({ scale: _exportScale(size1.width, size1.height, 3, 12e6) }) : size1;
     const c1 = document.createElement('canvas');
     c1.width = vp1.width; c1.height = vp1.height;
     await pdfRender(page1, { canvasContext: c1.getContext('2d'), viewport: vp1 }).promise;
@@ -20098,7 +20317,6 @@ async function executeCompare() {
 
     // v3.1 — COLOUR OVERLAY mode: current doc's ink → RED, revision's → BLUE,
     // agreement → dark. Opens as a new document tab, Bluebeam Overlay-style.
-    const mode = document.getElementById('compare-mode')?.value || 'clouds';
     if (mode === 'overlay') {
       const d1o = c1.getContext('2d').getImageData(0, 0, c1.width, c1.height);
       const d2o = c2.getContext('2d').getImageData(0, 0, c2.width, c2.height);
@@ -20117,8 +20335,8 @@ async function executeCompare() {
       const pngBytes = await (await fetch(oc.toDataURL('image/png'))).arrayBuffer();
       const odoc = await PDFLib.PDFDocument.create();
       const img = await odoc.embedPng(pngBytes);
-      const pg = odoc.addPage([vp1.width, vp1.height]);
-      pg.drawImage(img, { x: 0, y: 0, width: vp1.width, height: vp1.height });
+      const pg = odoc.addPage([size1.width, size1.height]);
+      pg.drawImage(img, { x: 0, y: 0, width: size1.width, height: size1.height });
       const obytes = await odoc.save();
       closeCurrentModal();
       await loadPdf(obytes.buffer.slice(obytes.byteOffset, obytes.byteOffset + obytes.byteLength),
@@ -23683,7 +23901,7 @@ function drawReviewBadges(ctx) {
   const items = annotations.filter(a => a.needsReview && a.page === currentPage);
   if (!items.length) return;
   ctx.save();
-  ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+  _toPageSpace(ctx);
   const lw = 1.5 / currentScale, pad = 6 / currentScale, r = 8 / currentScale;
   items.forEach(a => {
     let b = _annBounds(a);
@@ -23981,7 +24199,7 @@ function addVisualSearchCounts() {
 function drawVisualSearchOverlay(ctx) {
   if (!_vs) return;
   ctx.save();
-  ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+  _toPageSpace(ctx);
   const lw = 1.5 / currentScale;
   if (_vs.page === currentPage) {
     ctx.strokeStyle = '#2E86DE'; ctx.lineWidth = lw; ctx.setLineDash([4 / currentScale, 3 / currentScale]);
@@ -24221,7 +24439,7 @@ function drawSheetLinkOverlay(ctx) {
   const mine = sheetLinks.filter(l => l.page === currentPage);
   if (!mine.length) return;
   ctx.save();
-  ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+  _toPageSpace(ctx);
   ctx.lineWidth = 1 / currentScale;
   mine.forEach(l => {
     ctx.fillStyle = 'rgba(46,134,222,.10)'; ctx.fillRect(l.x, l.y, l.w, l.h);
@@ -25507,7 +25725,7 @@ function drawAgentReviewOverlay(ctx) {
   const pend = annotations.filter(a => a.page === currentPage && _agentPending(a) && annVisible(a));
   if (!pend.length) return;
   ctx.save();
-  ctx.setTransform(currentScale, 0, 0, currentScale, 0, 0);
+  _toPageSpace(ctx);
   ctx.strokeStyle = '#7c3aed';
   ctx.lineWidth = 1.5 / currentScale;
   ctx.setLineDash([6 / currentScale, 4 / currentScale]);

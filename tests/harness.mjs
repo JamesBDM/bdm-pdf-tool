@@ -19,7 +19,7 @@ export const WORK = path.join(HERE, '.work');
 const APP = 'BDM-PDF-Markup-Tool.html';
 // Chromium to drive: $CHROMIUM_PATH, else the first browser found in the
 // usual places (Linux CI image, then Chrome / Edge on Windows).
-const CHROMIUM = process.env.CHROMIUM_PATH || [
+export const CHROMIUM = process.env.CHROMIUM_PATH || [
   '/opt/pw-browsers/chromium',
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
@@ -49,7 +49,7 @@ export function buildAppUnderTest() {
   fs.writeFileSync(path.join(WORK, 'app-under-test.html'), html);
 }
 
-export function serve() {
+export function serve(port = 0) {
   const server = http.createServer((req, res) => {
     const rel = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '');
     for (const root of [WORK, REPO]) {
@@ -62,16 +62,17 @@ export function serve() {
     }
     res.writeHead(404).end('not found');
   });
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({
+  return new Promise(resolve => server.listen(port, '127.0.0.1', () => resolve({
     port: server.address().port,
     close: () => new Promise(r => server.close(r)),
   })));
 }
 
 // Open the app with `pdfFile` loaded. Returns the page plus collected noise.
-export async function openApp(port, pdfFile) {
+// `context` is passed to Playwright, e.g. { deviceScaleFactor: 1.5 } for 150% scaling.
+export async function openApp(port, pdfFile, context = {}) {
   const browser = await chromium.launch({ executablePath: CHROMIUM });
-  const page = await browser.newPage();
+  const page = await browser.newPage({ serviceWorkers: 'block', ...context });
   const errors = [], dialogs = [];
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
   page.on('console', m => {
